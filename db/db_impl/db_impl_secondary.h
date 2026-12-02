@@ -6,6 +6,9 @@
 #pragma once
 
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -247,6 +250,20 @@ class DBImplSecondary : public DBImpl {
   // method can take long time due to all the I/O and CPU costs.
   Status TryCatchUpWithPrimary() override;
 
+  // Continuous tailing; returns on error, shutdown, or StopCatchUpWithPrimary().
+  // Two threads read MANIFEST and WAL, holding mutex_ only while applying.
+  void KeepCatchUpWithPrimary();
+
+  // Stop tailing and wait for both reader threads to exit; also called by
+  // Close() and the destructor.  No-op when tailing is not running.
+  void StopCatchUpWithPrimary();
+
+  // Status of the last KeepCatchUpWithPrimary() run.
+  Status GetCatchUpExitStatus();
+
+  // Close() stops tailing before the base class tears down versions_.
+  Status Close() override;
+
   // Try to find log reader using log_number from log_readers_ map, initialize
   // if it doesn't exist
   Status MaybeInitLogReader(uint64_t log_number,
@@ -312,6 +329,19 @@ class DBImplSecondary : public DBImpl {
   std::unique_ptr<log::FragmentBufferedReader> manifest_reader_;
   std::unique_ptr<log::Reader::Reporter> manifest_reporter_;
   std::unique_ptr<Status> manifest_reader_status_;
+
+  enum class CatchUpState { kIdle, kRunning, kStopping };
+
+  // Shared between KeepCatchUpWithPrimary() and StopCatchUpWithPrimary().
+  std::atomic<CatchUpState> catch_up_state_{CatchUpState::kIdle};
+  std::mutex catch_up_state_mutex_;
+  std::condition_variable catch_up_state_cv_;
+  bool catch_up_closing_ = false;
+  Status catch_up_exit_status_;
+
+  // Disable blocking reads on the manifest/WAL readers.  The FUSE layer also
+  // wakes readers already waiting, so this doubles as the stop wake.
+  void DisableBlockingRead();
 
   // Cache log readers for each log number, used for continue WAL replay
   // after recovery

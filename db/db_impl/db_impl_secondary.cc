@@ -6,13 +6,17 @@
 #include "db/db_impl/db_impl_secondary.h"
 
 #include <cinttypes>
+#include <chrono>
+#include <thread>
 
 #include "db/arena_wrapped_db_iter.h"
 #include "db/merge_context.h"
+#include "db/version_edit_handler.h"
 #include "logging/auto_roll_logger.h"
 #include "logging/logging.h"
 #include "monitoring/perf_context_imp.h"
 #include "rocksdb/configurable.h"
+#include "test_util/sync_point.h"
 #include "util/cast_util.h"
 #include "util/write_batch_util.h"
 
@@ -28,7 +32,67 @@ DBImplSecondary::DBImplSecondary(const DBOptions& db_options,
   LogFlush(immutable_db_options_.info_log);
 }
 
-DBImplSecondary::~DBImplSecondary() {}
+DBImplSecondary::~DBImplSecondary() { StopCatchUpWithPrimary(); }
+
+Status DBImplSecondary::Close() {
+  {
+    std::lock_guard<std::mutex> lk(catch_up_state_mutex_);
+    catch_up_closing_ = true;
+  }
+  StopCatchUpWithPrimary();
+  Status s = DBImpl::Close();
+  if (!s.ok()) {
+    ROCKS_LOG_WARN(immutable_db_options_.info_log,
+                   "Close failed (%s); tailing was stopped and must be "
+                   "restarted",
+                   s.ToString().c_str());
+    std::lock_guard<std::mutex> lk(catch_up_state_mutex_);
+    catch_up_closing_ = false;
+  }
+  return s;
+}
+
+void DBImplSecondary::StopCatchUpWithPrimary() {
+  CatchUpState expected = CatchUpState::kRunning;
+  if (!catch_up_state_.compare_exchange_strong(
+          expected, CatchUpState::kStopping, std::memory_order_acq_rel) &&
+      expected == CatchUpState::kIdle) {
+    return;
+  }
+
+  auto is_idle = [this]() {
+    return catch_up_state_.load(std::memory_order_acquire) == CatchUpState::kIdle;
+  };
+
+  std::unique_lock<std::mutex> lk(catch_up_state_mutex_);
+  while (!is_idle()) {
+    lk.unlock();
+    DisableBlockingRead();
+    lk.lock();
+    if (!is_idle()) {
+      catch_up_state_.store(CatchUpState::kStopping,
+                            std::memory_order_release);
+      catch_up_state_cv_.wait_for(lk, std::chrono::milliseconds(10), is_idle);
+    }
+  }
+}
+
+Status DBImplSecondary::GetCatchUpExitStatus() {
+  std::lock_guard<std::mutex> lk(catch_up_state_mutex_);
+  return catch_up_exit_status_;
+}
+
+void DBImplSecondary::DisableBlockingRead() {
+  InstrumentedMutexLock lock_guard(&mutex_);
+  if (manifest_reader_) {
+    manifest_reader_->file()->file()->SetBlockingRead(false)
+        .PermitUncheckedError();
+  }
+  for (auto& entry : log_readers_) {
+    entry.second->reader_->file()->file()->SetBlockingRead(false)
+        .PermitUncheckedError();
+  }
+}
 
 Status DBImplSecondary::Recover(
     const std::vector<ColumnFamilyDescriptor>& column_families,
@@ -253,8 +317,11 @@ Status DBImplSecondary::RecoverLogFiles(
       tail_pos = fmap->tail_pos.get();
       assert(tail_pos != nullptr);
     }
-    while (reader->ReadRecord(&record, &scratch,
-                              immutable_db_options_.wal_recovery_mode) &&
+    // The primary is live: stop at an incomplete trailing record instead of
+    // treating it as corruption. Checksum errors are still reported.
+    while (reader->ReadRecord(
+               &record, &scratch,
+               WALRecoveryMode::kTolerateCorruptedTailRecords) &&
            wal_read_status->ok() && status.ok()) {
       if (record.size() < WriteBatchInternal::kHeader) {
         reader->GetReporter()->Corruption(
@@ -788,6 +855,597 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
   }
   purge_files_job_context.Clean();
   return s;
+}
+
+// Tailing-fuse: continuous catch-up, only returns on error or shutdown.
+//
+// Background
+// ----------
+// RocksDB's TryCatchUpWithPrimary() periodically polls the primary's WAL
+// and MANIFEST.  The classic pattern is: read WAL → EOF → sleep → retry.
+// This forces a trade-off between CPU consumption and replication lag.
+//
+// A Chinese-language article, "四两拨千斤：微秒延迟的消息队列：用 fuse 实现"
+// (https://zhuanlan.zhihu.com/p/980873076), describes an alternative:
+// mount the WAL (and optionally the MANIFEST) on a custom FUSE filesystem
+// ("tailing-fuse") whose read(2) blocks at EOF on files that are still
+// open for writing.  When the primary instance appends data, the blocked
+// reader is woken immediately — polling becomes "push from the filesystem"
+// with microsecond overhead.
+//
+// The tailing-fuse implementation:
+//   https://github.com/rockeet/libfuse/tree/passthrough-tailing-read-better-log
+//
+// The problem with TryCatchUpWithPrimary on tailing-fuse
+// -------------------------------------------------------
+// The vanilla method serialises:
+//   1. ReadAndApply(MANIFEST)  – read and apply all new version edits
+//   2. FindAndRecoverLogFiles  – discover and replay new WALs
+//   3. cleanup, return         – caller sleeps and loops
+//
+// On a tailing-fuse mount step 1 never returns because ReadRecord inside
+// the MANIFEST reader blocks at EOF.  WAL processing is starved forever.
+// Putting MANIFEST and WAL reads in the same interleaved loop doesn't
+// help either — whichever stream is read first may block and starve the
+// other.
+//
+// Solution: two independent reader threads
+// -----------------------------------------
+// Each of the two threads runs its own "read one record → lock → apply →
+// unlock" cycle.  The key design point is that the secondary mutex is
+// held ONLY during the short apply phase, so a blocking I/O on one
+// stream never prevents the other stream from making progress.
+//
+// Execution flow (tailing-fuse):
+//
+//   MANIFEST thread                      WAL thread
+//   ┌──────────────────┐                ┌──────────────────┐
+//   │ MaybeSwitch      │ ← quick check  │ PickReader       │ ← oldest WAL reader
+//   │ ReadRecord       │ ← blocks at    │ ReadRecord       │ ← blocks at
+//   │                  │   MANIFEST EOF │                  │   WAL EOF
+//   │ Lock mutex_      │                │ Lock mutex_      │
+//   │ ApplyOneRecord   │                │ InsertInto       │
+//   │ InstallSuperVer  │                │ Update seqnum    │
+//   │ Unlock mutex_    │                │ InstallSuperVer  │
+//   └──────────────────┘                └──────────────────┘
+//
+// The two streams are decoupled: the WAL thread does not depend on
+// MANIFEST results before replaying records, and the MANIFEST thread
+// independently updates SST-file metadata and column-family state in
+// VersionSet.  They coordinate implicitly through the shared VersionSet
+// and MemTableList.
+//
+// When the primary switches to a new WAL (closing the old one), the
+// tailing-fuse read on the old WAL unblocks and returns EOF.  The WAL
+// thread then calls FindNewLogNumbers, discovers the new WAL, opens a
+// reader for it, and continues tailing.
+//
+// Exit
+// ----
+// The function returns when shutting_down_ is set (via DB::Close), when
+// StopCatchUpWithPrimary() is called, or when an I/O / decoding error occurs.
+void DBImplSecondary::KeepCatchUpWithPrimary() {
+  {
+    std::lock_guard<std::mutex> lk(catch_up_state_mutex_);
+    if (catch_up_closing_ ||
+        catch_up_state_.load(std::memory_order_acquire) !=
+            CatchUpState::kIdle) {
+      return;
+    }
+    catch_up_state_.store(CatchUpState::kRunning, std::memory_order_release);
+  }
+
+  std::atomic<bool> tailing_error{false};
+  Status tailing_status;
+  std::mutex error_mtx;
+  std::atomic<int> workers_running{2};
+
+  auto stop_requested = [&]() {
+    return catch_up_state_.load(std::memory_order_acquire) !=
+               CatchUpState::kRunning ||
+           shutting_down_.load(std::memory_order_acquire) ||
+           tailing_error.load(std::memory_order_acquire);
+  };
+
+  auto set_tailing_error = [&](const Status& s) {
+    {
+      std::lock_guard<std::mutex> l(error_mtx);
+      if (tailing_error.load(std::memory_order_relaxed)) {
+        return;
+      }
+      tailing_status = s;
+      tailing_error.store(true, std::memory_order_release);
+    }
+    while (workers_running.load(std::memory_order_acquire) > 1) {
+      DisableBlockingRead();
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+
+  // Mirrors the cleanup tail of TryCatchUpWithPrimary().
+  auto purge_obsolete_files = [&]() {
+    JobContext job_context(0);
+    {
+      InstrumentedMutexLock lock_guard(&mutex_);
+      if (!stop_requested()) {
+        FindObsoleteFiles(&job_context, /*force=*/false);
+      }
+    }
+    if (job_context.HaveSomethingToDelete()) {
+      PurgeObsoleteFiles(job_context);
+    }
+    job_context.Clean();
+  };
+
+  // Caller must hold mutex_.  The default is non-blocking so recovery reads
+  // return EOF; only the readers owned by this catch-up loop block.
+  auto enable_blocking_read_locked = [&]() {
+    manifest_reader_->file()->file()->SetBlockingRead(true)
+        .PermitUncheckedError();
+    for (auto& entry : log_readers_) {
+      entry.second->reader_->file()->file()->SetBlockingRead(true)
+          .PermitUncheckedError();
+    }
+  };
+
+  // Caller must hold mutex_.
+  auto discover_new_logs_locked = [&]() -> Status {
+    std::vector<uint64_t> new_logs;
+    Status s = FindNewLogNumbers(&new_logs);
+    if (!s.ok()) return s;
+    bool added = false;
+    for (auto new_ln : new_logs) {
+      log::FragmentBufferedReader* r = nullptr;
+      s = MaybeInitLogReader(new_ln, &r);
+      if (s.IsPathNotFound()) {
+        s = Status::OK();
+        continue;
+      }
+      if (!s.ok()) return s;
+      versions_->MarkFileNumberUsed(new_ln);
+      added = true;
+    }
+    // New WAL readers are non-blocking until enabled here.
+    if (added) {
+      enable_blocking_read_locked();
+    }
+    return s;
+  };
+
+  // Empty is not an error; the WAL loop keeps waiting.
+  auto drop_purged_wal = [&]() -> Status {
+    InstrumentedMutexLock lock_guard(&mutex_);
+    log_readers_.erase(log_readers_.begin());
+    return discover_new_logs_locked();
+  };
+
+  auto leave = [&]() {
+    DisableBlockingRead();
+    if (tailing_error.load(std::memory_order_acquire)) {
+      if (tailing_status.IsNotSupported()) {
+        ROCKS_LOG_INFO(immutable_db_options_.info_log,
+                       "KeepCatchUpWithPrimary exit: %s",
+                       tailing_status.ToString().c_str());
+      } else {
+        ROCKS_LOG_ERROR(immutable_db_options_.info_log,
+                        "KeepCatchUpWithPrimary exit error: %s",
+                        tailing_status.ToString().c_str());
+      }
+    }
+    TEST_SYNC_POINT("DBImplSecondary::KeepCatchUp:Exit");
+
+    std::lock_guard<std::mutex> lk(catch_up_state_mutex_);
+    catch_up_exit_status_ = tailing_status;
+    catch_up_state_.store(CatchUpState::kIdle, std::memory_order_release);
+    catch_up_state_cv_.notify_all();
+  };
+
+  // Only state that is fixed for the whole session is checked here.
+  bool start = true;
+  {
+    InstrumentedMutexLock lock_guard(&mutex_);
+    if (shutting_down_.load(std::memory_order_acquire)) {
+      start = false;
+    } else {
+      assert(versions_.get() != nullptr);
+      assert(manifest_reader_.get() != nullptr);
+      assert(manifest_reader_status_.get() != nullptr);
+    }
+  }
+  if (!start) {
+    leave();
+    return;
+  }
+  if (!immutable_db_options_.memtable_as_log_index) {
+    tailing_status = Status::NotSupported("tailing catch-up requires memtable_as_log_index");
+    tailing_error.store(true, std::memory_order_release);
+    leave();
+    return;
+  }
+  // Readahead hides the fd from SetBlockingRead().
+  if (immutable_db_options_.log_readahead_size > 0) {
+    tailing_status = Status::NotSupported("log_readahead_size must be 0 for tailing catch-up");
+    tailing_error.store(true, std::memory_order_release);
+    leave();
+    return;
+  }
+  {
+    InstrumentedMutexLock lock_guard(&mutex_);
+    enable_blocking_read_locked();
+  }
+  // --- MANIFEST reader thread ---
+  auto manifest_worker = [&]() {
+    const auto& log = immutable_db_options_.info_log;
+    auto* reactive_vs = static_cast_with_check<ReactiveVersionSet>(versions_.get());
+    ManifestTailer* manifest_tailer = reactive_vs->manifest_tailer();
+    std::string enabled_manifest;
+    while (!stop_requested()) {
+      // Mutates manifest_reader_; serialize with the apply phase.
+      Status rs;
+      {
+        InstrumentedMutexLock lock_guard(&mutex_);
+        if (stop_requested()) {
+          break;
+        }
+        rs = reactive_vs->MaybeSwitchManifest(manifest_reader_->GetReporter(),
+                                              &manifest_reader_);
+        if (rs.ok()) {
+          std::string cur = manifest_reader_->file()->file_name();
+          if (cur != enabled_manifest) {
+            manifest_reader_->file()->file()->SetBlockingRead(true)
+                .PermitUncheckedError();
+            enabled_manifest = std::move(cur);
+          }
+        }
+      }
+      if (!rs.ok()) {
+        if (rs.IsTryAgain()) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          continue;
+        }
+        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest I/O: %s",
+                        rs.ToString().c_str());
+        set_tailing_error(rs);
+        break;
+      }
+      Slice record;
+      std::string scratch;
+      bool manifest_read_ok = manifest_reader_->ReadRecord(&record, &scratch);
+      if (!manifest_read_ok) {
+        TEST_SYNC_POINT_CALLBACK(
+            "DBImplSecondary::KeepCatchUp:ManifestReadFailed",
+            manifest_reader_status_.get());
+      }
+      // ReadRecord may report corruption and still return a record.
+      if (!manifest_reader_status_->ok()) {
+        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest read: %s",
+                        manifest_reader_status_->ToString().c_str());
+        set_tailing_error(*manifest_reader_status_);
+        manifest_reader_status_->PermitUncheckedError();
+        break;
+      }
+      if (!manifest_read_ok) {
+        // Blocks at EOF on tailing-fuse; otherwise back off.
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        continue;
+      }
+
+      std::unordered_set<ColumnFamilyData*> m_cfds;
+      mutex_.Lock();
+      // Only Close() invalidates versions_.
+      if (shutting_down_.load(std::memory_order_acquire)) {
+        mutex_.Unlock();
+        break;
+      }
+      Status s = manifest_tailer->ApplyOneManifestRecord(
+          record, &m_cfds, manifest_reader_.get());
+      if (!s.ok()) {
+        mutex_.Unlock();
+        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest apply: %s",
+                        s.ToString().c_str());
+        set_tailing_error(s);
+        break;
+      }
+      SuperVersionContext sv_context(true);
+      autovector<MemTable*> mt_free;
+      for (auto cfd : m_cfds) {
+        if (cfd->IsDropped()) continue;
+        cfd->imm()->RemoveOldMemTables(cfd->GetLogNumber(), &mt_free);
+        cfd->InstallSuperVersion(&sv_context, &mutex_);
+        sv_context.NewSuperVersion();
+      }
+      mutex_.Unlock();
+      sv_context.Clean();
+      for (auto m : mt_free) delete m;
+      TEST_SYNC_POINT(
+          "DBImplSecondary::KeepCatchUp:ManifestRecordApplied");
+      if (stop_requested()) {
+        break;
+      }
+      if (!m_cfds.empty()) {
+        purge_obsolete_files();
+      }
+    }
+    workers_running.fetch_sub(1, std::memory_order_acq_rel);
+  };
+
+  // --- WAL reader thread ---
+  auto wal_worker = [&]() {
+    const auto wal_recovery_mode = WALRecoveryMode::kTolerateCorruptedTailRecords;
+    const auto& log = immutable_db_options_.info_log;
+
+    SuperVersionContext sv_context;
+    autovector<MemTable*> mt_free;
+
+    // Caller must hold mutex_.
+    auto apply_wal_record = [&](LogReaderContainer* wal_container,
+                                const Slice& rec) -> Status {
+      auto* reader = wal_container->reader_;
+      uint64_t cur_log_number = reader->GetLogNumber();
+      const auto& running_ts_sz = versions_->GetRunningColumnFamiliesTimestampSize();
+
+      if (rec.size() < WriteBatchInternal::kHeader) {
+        reader->GetReporter()->Corruption(
+            rec.size(), Status::Corruption("log record too small"));
+        return Status::OK();
+      }
+
+      WriteBatch batch;
+      Status ws = WriteBatchInternal::SetContents(&batch, rec);
+      if (!ws.ok()) return ws;
+
+      const UnorderedMap<uint32_t, size_t>& record_ts_sz = reader->GetRecordedTimestampSize();
+      ws = HandleWriteBatchTimestampSizeDifference(
+          &batch, running_ts_sz, record_ts_sz,
+          TimestampSizeConsistencyMode::kVerifyConsistency);
+      if (!ws.ok()) return ws;
+
+      SequenceNumber seq_of_batch = WriteBatchInternal::Sequence(&batch);
+      std::vector<uint32_t> column_family_ids;
+      ws = CollectColumnFamilyIdsFromWriteBatch(batch, &column_family_ids);
+      if (!ws.ok()) return ws;
+
+      SequenceNumber next_sequence = seq_of_batch;
+      std::unordered_set<ColumnFamilyData*> sv_needed;
+
+      uint64_t* tail_pos = nullptr;
+      if (auto fmap = wal_container->fmap_) {
+        batch.SetWAL({fmap, cur_log_number, 0});
+        tail_pos = fmap->tail_pos.get();
+        assert(tail_pos != nullptr);
+      }
+
+      for (const auto id : column_family_ids) {
+        ColumnFamilyData* cfd =
+            versions_->GetColumnFamilySet()->GetColumnFamily(id);
+        // The CF may not be known yet; see ManifestTailer::OnColumnFamilyAdd.
+        if (cfd == nullptr) continue;
+
+        const std::vector<FileMetaData*>& l0_files = cfd->current()->storage_info()->LevelFiles(0);
+        SequenceNumber seq =
+            l0_files.empty() ? 0 : l0_files.back()->fd.largest_seqno;
+        if (seq_of_batch <= seq) continue;
+
+        auto cl_it = cfd_to_current_log_.find(cfd);
+        uint64_t curr_log_num =
+            cl_it != cfd_to_current_log_.end()
+                ? cl_it->second
+                : std::numeric_limits<uint64_t>::max();
+
+        if (!cfd->mem()->IsEmpty() &&
+            (curr_log_num == std::numeric_limits<uint64_t>::max() ||
+             curr_log_num != cur_log_number)) {
+          const MutableCFOptions mutable_cf_options = *cfd->GetLatestMutableCFOptions();
+          MemTable* new_mem = cfd->ConstructNewMemtable(mutable_cf_options, seq_of_batch);
+          cfd->mem()->SetNextLogNumber(cur_log_number);
+          cfd->mem()->ConstructFragmentedRangeTombstones();
+          cfd->imm()->Add(cfd->mem(), &mt_free);
+          new_mem->Ref();
+          cfd->SetMemtable(new_mem);
+          sv_needed.insert(cfd);
+        }
+      }
+
+      if (tail_pos) {
+        batch.SetOffsetOfWAL(reader->LastRecordOffset());
+        *tail_pos = reader->LastRecordEnd();
+      }
+
+      bool has_valid_writes = false;
+      ws = WriteBatchInternal::InsertInto(
+          &batch, column_family_memtables_.get(),
+          nullptr /* flush_scheduler */,
+          nullptr /* trim_history_scheduler */,
+          true /* ignore_missing_cf */, cur_log_number, this,
+          false /* concurrent_memtable_writes */,
+          &next_sequence, &has_valid_writes,
+          seq_per_batch_, batch_per_txn_);
+
+      if (ws.ok()) {
+        for (const auto id : column_family_ids) {
+          ColumnFamilyData* cfd =
+              versions_->GetColumnFamilySet()->GetColumnFamily(id);
+          if (cfd == nullptr) continue;
+          auto [iter, success] = cfd_to_current_log_.emplace(cfd, cur_log_number);
+          if (!success && cur_log_number > iter->second) {
+            iter->second = cur_log_number;
+          }
+        }
+        auto last_sequence = next_sequence - 1;
+        if ((next_sequence != kMaxSequenceNumber) &&
+            (versions_->LastSequence() <= last_sequence)) {
+          versions_->SetLastAllocatedSequence(last_sequence);
+          versions_->SetLastPublishedSequence(last_sequence);
+          versions_->SetLastSequence(last_sequence);
+        }
+      }
+
+      // Make newly sealed memtables visible to concurrent reads.
+      for (auto cfd : sv_needed) {
+        if (cfd->IsDropped()) continue;
+        if (sv_context.new_superversion == nullptr) {
+          sv_context.NewSuperVersion();
+        }
+        cfd->InstallSuperVersion(&sv_context, &mutex_);
+      }
+      return ws;
+    };
+
+    while (!stop_requested()) {
+      // Pick the oldest WAL so records are applied in log-number order.
+      mutex_.Lock();
+      if (stop_requested()) {
+        mutex_.Unlock();
+        break;
+      }
+      if (log_readers_.empty()) {
+        Status ds = discover_new_logs_locked();
+        const bool still_empty = log_readers_.empty();
+        mutex_.Unlock();
+        if (!ds.ok()) {
+          ROCKS_LOG_ERROR(log, "KeepCatchUp WAL discover: %s",
+                          ds.ToString().c_str());
+          set_tailing_error(ds);
+          break;
+        }
+        if (still_empty) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        continue;
+      }
+      LogReaderContainer* container = log_readers_.begin()->second.get();
+      auto* wal_reader = container->reader_;
+      auto* wal_rstatus = container->status_;
+      mutex_.Unlock();
+
+      // Read one WAL record (no mutex — may block on tailing-fuse).
+      std::string scratch;
+      Slice record;
+      const bool wal_read_ok = wal_reader->ReadRecord(&record, &scratch, wal_recovery_mode);
+      if (!wal_read_ok) {
+        TEST_SYNC_POINT_CALLBACK(
+            "DBImplSecondary::KeepCatchUp:WALReadFailed", wal_rstatus);
+        if (!wal_rstatus->ok()) {
+          if (wal_rstatus->IsPathNotFound()) {
+            Status ds = drop_purged_wal();
+            if (!ds.ok()) {
+              ROCKS_LOG_ERROR(log, "KeepCatchUp WAL drop: %s",
+                              ds.ToString().c_str());
+              set_tailing_error(ds);
+              break;
+            }
+            continue;
+          }
+          ROCKS_LOG_ERROR(log, "KeepCatchUp WAL read: %s",
+                          wal_rstatus->ToString().c_str());
+          set_tailing_error(*wal_rstatus);
+          break;
+        }
+        // Advance to the next already-open WAL before dropping this one.
+        mutex_.Lock();
+        if (stop_requested()) {
+          mutex_.Unlock();
+          break;
+        }
+        if (log_readers_.size() > 1) {
+          // Remove only the drained reader.
+          log_readers_.erase(log_readers_.begin());
+          mutex_.Unlock();
+          continue;
+        }
+        // Look for WALs created since then.
+        const size_t readers_before = log_readers_.size();
+        Status ds = discover_new_logs_locked();
+        if (!ds.ok()) {
+          mutex_.Unlock();
+          ROCKS_LOG_ERROR(log, "KeepCatchUp WAL discover: %s",
+                          ds.ToString().c_str());
+          set_tailing_error(ds);
+          break;
+        }
+        const bool discovered_new = log_readers_.size() > readers_before;
+        mutex_.Unlock();
+        if (!discovered_new) {
+          // Back off briefly; reads at EOF do not block here.
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        continue;
+      }
+
+      TEST_SYNC_POINT_CALLBACK(
+          "DBImplSecondary::KeepCatchUp:WALReadSucceeded", wal_rstatus);
+      // Do not apply records from a stream reported corrupt.
+      if (!wal_rstatus->ok()) {
+        ROCKS_LOG_ERROR(log, "KeepCatchUp WAL read: %s",
+                        wal_rstatus->ToString().c_str());
+        set_tailing_error(*wal_rstatus);
+        break;
+      }
+
+      mutex_.Lock();
+      // Only Close() invalidates versions_.
+      if (shutting_down_.load(std::memory_order_acquire)) {
+        mutex_.Unlock();
+        break;
+      }
+      Status s = apply_wal_record(container, record);
+      mutex_.Unlock();
+      sv_context.Clean();
+      for (auto m : mt_free) delete m;
+      mt_free.clear();
+      if (!s.ok()) {
+        ROCKS_LOG_ERROR(log, "KeepCatchUp WAL apply: %s",
+                        s.ToString().c_str());
+        set_tailing_error(s);
+        break;
+      }
+      if (!wal_rstatus->ok()) {
+        // Surface corruption seen while applying.
+        if (wal_rstatus->IsPathNotFound()) {
+          Status ds = drop_purged_wal();
+          if (!ds.ok()) {
+            ROCKS_LOG_ERROR(log, "KeepCatchUp WAL drop: %s",
+                            ds.ToString().c_str());
+            set_tailing_error(ds);
+            break;
+          }
+          continue;
+        }
+        ROCKS_LOG_ERROR(log, "KeepCatchUp WAL read: %s",
+                        wal_rstatus->ToString().c_str());
+        set_tailing_error(*wal_rstatus);
+        break;
+      }
+      TEST_SYNC_POINT("DBImplSecondary::KeepCatchUp:WALRecordApplied");
+      if (stop_requested()) {
+        break;
+      }
+    }
+    workers_running.fetch_sub(1, std::memory_order_acq_rel);
+  };
+
+  std::thread manifest_th;
+  std::thread wal_th;
+  try {
+    manifest_th = std::thread(manifest_worker);
+    wal_th = std::thread(wal_worker);
+  } catch (const std::exception& e) {
+    Status err = Status::Aborted(
+        std::string("Cannot start tailing thread: ") + e.what());
+    if (manifest_th.joinable()) {
+      set_tailing_error(err);
+      manifest_th.join();
+    } else {
+      tailing_status = err;
+      tailing_error.store(true, std::memory_order_release);
+    }
+    leave();
+    return;
+  }
+
+  manifest_th.join();
+  wal_th.join();
+  leave();
 }
 
 Status DB::OpenAsSecondary(const Options& options, const std::string& dbname,

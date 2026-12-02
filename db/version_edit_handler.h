@@ -170,6 +170,11 @@ class VersionEditHandler : public VersionEditHandlerBase {
   ColumnFamilyData* CreateCfAndInit(const ColumnFamilyOptions& cf_options,
                                     const VersionEdit& edit);
 
+  // Like CreateCfAndInit(), but returns nullptr instead of asserting when the
+  // column family cannot be created.
+  ColumnFamilyData* TryCreateCfAndInit(const ColumnFamilyOptions& cf_options,
+                                       const VersionEdit& edit);
+
   virtual ColumnFamilyData* DestroyCfAndCleanup(const VersionEdit& edit);
 
   virtual Status MaybeCreateVersion(const VersionEdit& edit,
@@ -200,6 +205,9 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
+  // When non-null, CheckIterationResult() only creates Versions for these
+  // column families.
+  const std::unordered_set<ColumnFamilyData*>* finalize_cfds_ = nullptr;
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   EpochNumberRequirement epoch_number_requirement_;
   std::unordered_set<uint32_t> cfds_to_mark_no_udt_;
@@ -280,6 +288,14 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   bool MustOpenAllColumnFamilies() const override { return false; }
 
+ public:
+  // Apply one MANIFEST record read from the primary's tail.  Caller must
+  // hold the secondary instance's mutex_.
+  Status ApplyOneManifestRecord(
+      Slice& record, std::unordered_set<ColumnFamilyData*>* cfds_changed,
+      log::Reader* manifest_reader);
+
+ protected:
   Status ApplyVersionEdit(VersionEdit& edit, ColumnFamilyData** cfd) override;
 
   Status OnColumnFamilyAdd(VersionEdit& edit, ColumnFamilyData** cfd) override;

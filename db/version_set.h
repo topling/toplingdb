@@ -1802,12 +1802,15 @@ class ReactiveVersionSet : public VersionSet {
 
   std::vector<VersionEdit>& replay_buffer();
 
+  ManifestTailer* manifest_tailer() { return manifest_tailer_.get(); }
+
  protected:
   // REQUIRES db mutex
   Status ApplyOneVersionEditToBuilder(
       VersionEdit& edit, std::unordered_set<ColumnFamilyData*>* cfds_changed,
       VersionEdit* version_edit);
 
+ public:
   Status MaybeSwitchManifest(
       log::Reader::Reporter* reporter,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);

@@ -1951,6 +1951,7 @@ public:
     IOStatus ios;
     return {New(&ios, fs, fileno, fname, mmap_size), ios};
   }
+  static boost::intrusive_ptr<ReadonlyFileMmap> NewDummy(size_t size);
   uint64_t fileno;
   std::shared_ptr<uint64_t> tail_pos;
 };

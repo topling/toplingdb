@@ -142,6 +142,26 @@ IOStatus Reader::IsMemTableAsLogIndexFile
   return ios;
 }
 
+IOStatus Reader::IsManifestRawFormat(FileSystem& fs, const std::string& fname,
+                                     bool* result) {
+  FileOptions fopt;
+  IODebugContext dbg;
+  std::unique_ptr<FSSequentialFile> file;
+  IOStatus ios = fs.NewSequentialFile(fname, fopt, &file, &dbg);
+  if (!ios.ok()) {
+    return ios;
+  }
+  char buf[kManifestRawMagicSize];
+  Slice data;
+  ios = file->Read(kManifestRawMagicSize, fopt.io_options, &data, buf, &dbg);
+  if (!ios.ok()) {
+    return ios;
+  }
+  *result = data.size() == kManifestRawMagicSize &&
+            memcmp(data.data(), kManifestRawMagic, kManifestRawMagicSize) == 0;
+  return IOStatus::OK();
+}
+
 RecordType
 Reader::ReadRawRec(Slice* record, WALRecoveryMode wal_recovery_mode) {
 ReadNextRecord:
@@ -274,7 +294,6 @@ bool Reader::ReadRecord(Slice* record, std::string* scratch,
       record->clear(); // to fast fail user code
       return false;
     }
-    assert(!record->empty());
     ROCKSDB_ASSERT_EQ(t, kFullType);
     if (record_checksum != nullptr) {
       *record_checksum = XXH3_64bits(record->data(), record->size());

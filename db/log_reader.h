@@ -128,6 +128,7 @@ class Reader {
   }
   void InitSetMemTableAsLogIndex(FileSystem&);
   static IOStatus IsMemTableAsLogIndexFile(FileSystem&, const std::string& fname, bool*);
+  static IOStatus IsManifestRawFormat(FileSystem&, const std::string& fname, bool*);
 
  protected:
   std::shared_ptr<Logger> info_log_;

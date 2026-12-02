@@ -6,6 +6,9 @@
 #pragma once
 
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -42,6 +45,10 @@ class LogReaderContainer {
   log::Reader::Reporter* reporter_;
   Status* status_;
   boost::intrusive_ptr<ReadonlyFileMmap> fmap_;
+  // The last record read from reader_, but not applied because
+  // KeepCatchUpWithPrimary() was stopped while waiting for the MANIFEST.
+  std::string pending_record_;
+  bool has_pending_record_ = false;
   ~LogReaderContainer() {
     delete reader_;
     delete reporter_;
@@ -247,6 +254,33 @@ class DBImplSecondary : public DBImpl {
   // method can take long time due to all the I/O and CPU costs.
   Status TryCatchUpWithPrimary() override;
 
+  // Continuous tailing; returns on error, shutdown, or StopCatchUpWithPrimary().
+  // Two threads read MANIFEST and WAL, holding mutex_ only while applying.
+  void KeepCatchUpWithPrimary();
+
+  // Stop tailing and wait for both reader threads to exit; also called by
+  // Close() and the destructor.  No-op when tailing is not running.
+  void StopCatchUpWithPrimary();
+
+  // Status of the last KeepCatchUpWithPrimary() run.
+  Status GetCatchUpExitStatus();
+
+  // Close() stops tailing before the base class tears down versions_.
+  Status Close() override;
+
+  // Get the number and size of the newest WAL, {0, 0} if there is none. Does not
+  // need mutex_.
+  Status GetNewestWalEnd(std::pair<uint64_t, uint64_t>* end);
+
+  // Same for the current MANIFEST.
+  Status GetManifestEnd(std::pair<uint64_t, uint64_t>* end);
+
+  // Return the pending record of `container` if it has one, else read the next.
+  bool ReadWalRecord(LogReaderContainer* container, Slice* record, std::string* scratch);
+
+  // Open a WAL without touching log_readers_. Does not need mutex_.
+  Status OpenLogReader(uint64_t log_number, std::unique_ptr<LogReaderContainer>* container);
+
   // Try to find log reader using log_number from log_readers_ map, initialize
   // if it doesn't exist
   Status MaybeInitLogReader(uint64_t log_number,
@@ -318,6 +352,25 @@ class DBImplSecondary : public DBImpl {
   std::unique_ptr<log::FragmentBufferedReader> manifest_reader_;
   std::unique_ptr<log::Reader::Reporter> manifest_reporter_;
   std::unique_ptr<Status> manifest_reader_status_;
+
+  enum class CatchUpState { kIdle, kRunning, kStopping };
+
+  // Shared between KeepCatchUpWithPrimary() and StopCatchUpWithPrimary().
+  std::atomic<CatchUpState> catch_up_state_{CatchUpState::kIdle};
+  std::mutex catch_up_state_mutex_;
+  std::condition_variable catch_up_state_cv_;
+  bool catch_up_closing_ = false;
+  int try_catch_up_running_ = 0;
+  Status catch_up_exit_status_;
+
+  // Disable blocking reads on the manifest/WAL readers.  The FUSE layer also
+  // wakes readers already waiting, so this doubles as the stop wake.
+  void DisableBlockingRead();
+
+  // Edits that KeepCatchUpWithPrimary() had read from manifest_reader_, but not
+  // applied because it was stopped while waiting for the WAL. Apply them before
+  // reading on.
+  std::vector<VersionEdit> pending_manifest_edits_;
 
   // Cache log readers for each log number, used for continue WAL replay
   // after recovery

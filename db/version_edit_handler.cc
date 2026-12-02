@@ -17,6 +17,7 @@
 #include "db/version_edit.h"
 #include "logging/logging.h"
 #include "monitoring/persistent_stats_history.h"
+#include "rocksdb/preproc.h"
 #include "util/udt_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -456,6 +457,10 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
       if (cfd->IsDropped()) {
         continue;
       }
+      if (finalize_cfds_ != nullptr &&
+          finalize_cfds_->find(cfd) == finalize_cfds_->end()) {
+        continue;
+      }
       assert(cfd->initialized());
       VersionEdit edit;
       *s = MaybeCreateVersion(edit, cfd, /*force_create_version=*/true);
@@ -467,8 +472,8 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
   if (s->ok()) {
     version_set_->manifest_file_size_ = reader.GetReadOffset();
     assert(version_set_->manifest_file_size_ > 0);
-    version_set_->next_file_number_.store(version_edit_params_.GetNextFile() +
-                                          1);
+    // A concurrent WAL thread may already have marked a newer number used.
+    version_set_->MarkFileNumberUsed(version_edit_params_.GetNextFile());
     SequenceNumber last_seq = version_edit_params_.GetLastSequence();
     assert(last_seq != kMaxSequenceNumber);
     if (last_seq != kMaxSequenceNumber &&
@@ -997,8 +1002,97 @@ Status ManifestTailer::Initialize() {
   return s;
 }
 
+void ManifestTailer::PrepareFiles(const std::vector<VersionEdit>& edits,
+                                  InstrumentedMutex* mu) {
+  for (const auto& edit : edits) {
+    if (edit.GetNewFiles().empty() && edit.GetBlobFileAdditions().empty()) continue;
+    ColumnFamilyData* cfd;
+    {
+      InstrumentedMutexLock lock_guard(mu);
+      cfd = version_set_->GetColumnFamilySet()->GetColumnFamily(edit.GetColumnFamily());
+    }
+    // Only edits remove a column family from the set, so cfd stays valid.
+    if (cfd == nullptr) continue;
+    const MutableCFOptions& cf_opts = *cfd->GetLatestMutableCFOptions();
+    TableCache* table_cache = cfd->table_cache();
+    for (const auto& [level, meta] : edit.GetNewFiles()) {
+      const uint64_t file_num = meta.fd.GetNumber();
+      const std::string fpath = MakeTableFileName(cfd->ioptions()->cf_paths[0].path, file_num);
+      Status s = VersionEditHandlerPointInTime::VerifyFile(cfd, fpath, level, meta);
+      if (s.ok()) {
+        // With max_open_files == -1 the table stays cached, and open, until
+        // MaybeCreateVersion() pins it to the new version.
+        TableCache::TypedHandle* handle = nullptr;
+        s = table_cache->FindTable(
+            read_options_, version_set_->file_options(),
+            cfd->internal_comparator(), meta, &handle,
+            cf_opts.block_protection_bytes_per_key, cf_opts.prefix_extractor,
+            /*no_io=*/false, cfd->internal_stats()->GetFileReadHist(level),
+            /*skip_filters=*/false, level,
+            /*prefetch_index_and_filter_in_cache=*/false,
+            MaxFileSizeForL0MetaPin(cf_opts), meta.temperature);
+        if (handle != nullptr) table_cache->get_cache().Release(handle);
+      }
+      prepared_files_[file_num] = s;
+    }
+    for (const auto& blob : edit.GetBlobFileAdditions()) {
+      const uint64_t file_num = blob.GetBlobFileNumber();
+      prepared_files_[file_num] =
+          VersionEditHandlerPointInTime::VerifyBlobFile(cfd, file_num, blob);
+    }
+  }
+}
+
+Status ManifestTailer::ApplyEdits(
+    std::vector<VersionEdit>& edits,
+    std::unordered_set<ColumnFamilyData*>* cfds_changed,
+    log::Reader* manifest_reader) {
+  assert(cfds_changed != nullptr);
+  assert(manifest_reader != nullptr);
+  // The caller owns the set; do not leave stale pointers behind for a later
+  // ReadAndApply().
+  ROCKSDB_SCOPE_EXIT(cfds_changed_.clear());
+
+  Status s = Initialize();
+  if (!s.ok()) return s;
+
+  auto& read_buffer = GetReadBuffer();
+  bool applied = false;
+  for (auto& edit : edits) {
+    s = read_buffer.AddEdit(&edit);
+    if (!s.ok()) return s;
+    ColumnFamilyData* cfd = nullptr;
+    if (edit.IsInAtomicGroup()) {
+      if (!read_buffer.IsFull()) continue;
+      for (auto& e : read_buffer.replay_buffer()) {
+        s = ApplyVersionEdit(e, &cfd);
+        if (!s.ok()) return s;
+      }
+      read_buffer.Clear();
+    } else {
+      s = ApplyVersionEdit(edit, &cfd);
+      if (!s.ok()) return s;
+    }
+    applied = true;
+  }
+
+  if (applied) {
+    // ApplyVersionEdit() collects the live column families.
+    cfds_changed->swap(cfds_changed_);
+    finalize_cfds_ = cfds_changed;
+    CheckIterationResult(*manifest_reader, &s);
+    finalize_cfds_ = nullptr;
+  }
+  return s;
+}
+
 Status ManifestTailer::ApplyVersionEdit(VersionEdit& edit,
                                         ColumnFamilyData** cfd) {
+  if (edit.IsColumnFamilyDrop()) {
+    // Dropping may free the column family.
+    cfds_changed_.erase(version_set_->GetColumnFamilySet()->GetColumnFamily(
+        edit.GetColumnFamily()));
+  }
   Status s = VersionEditHandler::ApplyVersionEdit(edit, cfd);
   if (s.ok()) {
     assert(cfd);
@@ -1021,7 +1115,13 @@ Status ManifestTailer::OnColumnFamilyAdd(VersionEdit& edit,
   assert(cfd);
   *cfd = tmp_cfd;
   if (!tmp_cfd) {
-    // For now, ignore new column families created after Recover() succeeds.
+    // Column families that are not opened at Recover() are ignored. Remember it,
+    // later records refer to it. The snapshot of a new MANIFEST adds it again.
+    if (column_families_not_found_.emplace(edit.GetColumnFamily(), edit.GetColumnFamilyName()).second) {
+      ROCKS_LOG_WARN(version_set_->db_options()->info_log,
+                     "Ignore column family [%s] (ID %u) created by the primary, reopen to access it",
+                     edit.GetColumnFamilyName().c_str(), edit.GetColumnFamily());
+    }
     return Status::OK();
   }
   auto builder_iter = builders_.find(edit.GetColumnFamily());
@@ -1059,11 +1159,28 @@ void ManifestTailer::CheckIterationResult(const log::Reader& reader,
 Status ManifestTailer::VerifyFile(ColumnFamilyData* cfd,
                                   const std::string& fpath, int level,
                                   const FileMetaData& fmeta) {
+  if (auto it = prepared_files_.find(fmeta.fd.GetNumber()); it != prepared_files_.end()) {
+    Status prepared = it->second;
+    prepared_files_.erase(it);
+    return prepared;
+  }
   Status s =
       VersionEditHandlerPointInTime::VerifyFile(cfd, fpath, level, fmeta);
   // TODO: Open file or create hard link to prevent the file from being
   // deleted.
   return s;
+}
+
+Status ManifestTailer::VerifyBlobFile(ColumnFamilyData* cfd,
+                                      uint64_t blob_file_num,
+                                      const BlobFileAddition& blob_addition) {
+  if (auto it = prepared_files_.find(blob_file_num); it != prepared_files_.end()) {
+    Status prepared = it->second;
+    prepared_files_.erase(it);
+    return prepared;
+  }
+  return VersionEditHandlerPointInTime::VerifyBlobFile(cfd, blob_file_num,
+                                                       blob_addition);
 }
 
 void DumpManifestHandler::CheckIterationResult(const log::Reader& reader,

@@ -200,6 +200,9 @@ class VersionEditHandler : public VersionEditHandlerBase {
   std::shared_ptr<IOTracer> io_tracer_;
   bool skip_load_table_files_;
   bool initialized_;
+  // When non-null, CheckIterationResult() only creates Versions for these
+  // column families.
+  const std::unordered_set<ColumnFamilyData*>* finalize_cfds_ = nullptr;
   std::unique_ptr<std::unordered_map<uint32_t, std::string>> cf_to_cmp_names_;
   EpochNumberRequirement epoch_number_requirement_;
   std::unordered_set<uint32_t> cfds_to_mark_no_udt_;
@@ -280,6 +283,20 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   bool MustOpenAllColumnFamilies() const override { return false; }
 
+ public:
+  // Verify and open the files that `edits` add, so that ApplyEdits() finds the
+  // results and cached tables instead of doing file I/O under the DB mutex.
+  // Caller must not hold `mu`, and must be the only thread applying edits.
+  // Files of a column family that is not known yet are left to ApplyEdits().
+  void PrepareFiles(const std::vector<VersionEdit>& edits, InstrumentedMutex* mu);
+
+  // Apply edits read from the primary's MANIFEST and publish the result once.
+  // Caller must hold the secondary instance's mutex_.
+  Status ApplyEdits(std::vector<VersionEdit>& edits,
+                    std::unordered_set<ColumnFamilyData*>* cfds_changed,
+                    log::Reader* manifest_reader);
+
+ protected:
   Status ApplyVersionEdit(VersionEdit& edit, ColumnFamilyData** cfd) override;
 
   Status OnColumnFamilyAdd(VersionEdit& edit, ColumnFamilyData** cfd) override;
@@ -288,6 +305,8 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
 
   Status VerifyFile(ColumnFamilyData* cfd, const std::string& fpath, int level,
                     const FileMetaData& fmeta) override;
+  Status VerifyBlobFile(ColumnFamilyData* cfd, uint64_t blob_file_num,
+                        const BlobFileAddition& blob_addition) override;
 
   enum Mode : uint8_t {
     kRecovery = 0,
@@ -295,6 +314,9 @@ class ManifestTailer : public VersionEditHandlerPointInTime {
   };
 
   Mode mode_;
+  // PrepareFiles() results by file number, consumed by VerifyFile() and
+  // VerifyBlobFile(). An atomic group may span several ApplyEdits() calls.
+  std::unordered_map<uint64_t, Status> prepared_files_;
   std::unordered_set<ColumnFamilyData*> cfds_changed_;
 };
 

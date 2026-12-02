@@ -8,6 +8,13 @@
 // found in the LICENSE file. See the AUTHORS file for names of contributors.
 
 #include "db/db_impl/db_impl_secondary.h"
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #include "db/db_test_util.h"
 #include "db/db_with_timestamp_test_util.h"
 #include "port/stack_trace.h"
@@ -15,8 +22,31 @@
 #include "test_util/sync_point.h"
 #include "test_util/testutil.h"
 #include "utilities/fault_injection_env.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
+
+namespace {
+// Deterministic wait driven by SyncPoint callbacks.
+class EventCounter {
+ public:
+  void Notify() {
+    std::lock_guard<std::mutex> l(mu_);
+    ++count_;
+    cv_.notify_all();
+  }
+
+  bool WaitForAtLeast(size_t n, std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> l(mu_);
+    return cv_.wait_for(l, timeout, [&]() { return count_ >= n; });
+  }
+
+ private:
+  std::mutex mu_;
+  std::condition_variable cv_;
+  size_t count_ = 0;
+};
+}  // namespace
 
 class DBSecondaryTestBase : public DBBasicTestWithTimestampBase {
  public:
@@ -981,6 +1011,103 @@ TEST_F(DBSecondaryTest, SwitchManifest) {
   range_scan_db();
 }
 
+TEST_F(DBSecondaryTest, SwitchManifestKeepsOmittedColumnFamilyClosed) {
+  Options options;
+  options.env = env_;
+  options.max_open_files = -1;
+  options.max_manifest_file_size = 1;
+  CreateAndReopenWithCF({"omitted"}, options);
+  const auto id = handles_[1]->GetID();
+  OpenSecondary(options);
+  ASSERT_EQ(nullptr, db_secondary_full()->GetColumnFamilyHandleUnlocked(id));
+
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(nullptr, db_secondary_full()->GetColumnFamilyHandleUnlocked(id));
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ("value", value);
+}
+
+// The options of the new column family are unknown to the secondary. It must not
+// guess them, nor stop following the other column families.
+TEST_F(DBSecondaryTest, IgnoreColumnFamilyCreatedByPrimary) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  options.max_manifest_file_size = 1;
+  Reopen(options);
+  Options opts2 = options;
+  opts2.max_open_files = -1;
+  for (bool keep : {false, true}) {
+    SCOPED_TRACE(keep);
+    OpenSecondary(opts2);
+    DBImplSecondary* secondary = db_secondary_full();
+    std::thread t;
+    if (keep) t = std::thread([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+    ColumnFamilyOptions cf_opts;
+    cf_opts.comparator = ReverseBytewiseComparator();
+    cf_opts.merge_operator = MergeOperators::CreateStringAppendOperator();
+    ColumnFamilyHandle* handle = nullptr;
+    ASSERT_OK(db_->CreateColumnFamily(cf_opts, keep ? "new_keep" : "new_try", &handle));
+    const auto id = handle->GetID();
+    const std::string key = keep ? "k_keep" : "k_try";
+    ASSERT_OK(db_->Merge(WriteOptions(), handle, "k", "v"));
+    ASSERT_OK(db_->Flush(FlushOptions(), handle));
+    ASSERT_OK(db_->Merge(WriteOptions(), handle, "k", "v"));
+    ASSERT_OK(Put(key, "v"));
+    ASSERT_OK(Flush());
+
+    std::string value;
+    if (keep) {
+      for (int i = 0; i < 2000 && !db_secondary_->Get(ReadOptions(), key, &value).ok(); ++i) {
+        env_->SleepForMicroseconds(10 * 1000);
+      }
+      secondary->StopCatchUpWithPrimary();
+      t.join();
+      ASSERT_OK(secondary->GetCatchUpExitStatus());
+    }
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), key, &value));
+    ASSERT_EQ("v", value);
+    ASSERT_EQ(nullptr, secondary->GetColumnFamilyHandleUnlocked(id));
+    ASSERT_OK(db_->DropColumnFamily(handle));
+    ASSERT_OK(db_->DestroyColumnFamilyHandle(handle));
+    ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    CloseSecondary();
+  }
+}
+
+TEST_F(DBSecondaryTest, SwitchManifestWithRecreatedColumnFamily) {
+  Options options;
+  options.env = env_;
+  options.max_manifest_file_size = 1;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  ASSERT_OK(Put(1, "k", "old"));
+  ASSERT_OK(Flush(1));
+
+  Options opts2 = options;
+  opts2.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, opts2);
+
+  // The new MANIFEST has only the new "pikachu", without the drop of the old.
+  ASSERT_OK(db_->DropColumnFamily(handles_[1]));
+  ASSERT_OK(db_->DestroyColumnFamilyHandle(handles_[1]));
+  handles_.resize(1);
+  CreateColumnFamilies({"pikachu"}, options);
+  ASSERT_OK(Put(1, "k", "new"));
+  ASSERT_OK(Flush(1));
+  ASSERT_OK(Put("k", "v"));
+  ASSERT_OK(Flush());
+
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "k", &value));
+  ASSERT_EQ("v", value);
+}
+
 TEST_F(DBSecondaryTest, SwitchManifestTwice) {
   Options options;
   options.env = env_;
@@ -1774,6 +1901,747 @@ TEST_F(DBSecondaryTestWithTimestamp, Iterators) {
   delete iters[0];
 
   Close();
+}
+
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimary) {
+  // Meaningful with tailing-fuse.  On a regular filesystem reads at EOF
+  // return immediately and the loop polls, so this test is skipped unless
+  // explicitly enabled with:
+  //   TEST_TAILING_FUSE=1 ./db_secondary_test
+  if (!terark::getEnvBool("TEST_TAILING_FUSE")) {
+    ROCKSDB_GTEST_SKIP("Skipped: set TEST_TAILING_FUSE=1 to enable");
+    return;
+  }
+
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("foo", "initial_foo"));
+  ASSERT_OK(Put("bar", "initial_bar"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+
+  DBImplSecondary* secondary = db_secondary_full();
+
+  // Start the tailing loop in a background thread.
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  // Write more data while the tailing loop is running.
+  ASSERT_OK(Put("foo", "after_update1"));
+  ASSERT_OK(Put("baz", "new_baz"));
+
+  // Poll the secondary until it has caught up (timeout 10 s).
+  {
+    ReadOptions ropts;
+    ropts.verify_checksums = true;
+    std::string val;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (true) {
+      Status s = db_secondary_->Get(ropts, "foo", &val);
+      if (s.ok() && val == "after_update1") break;
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+          << "Timed out waiting for secondary to catch up";
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_OK(db_secondary_->Get(ropts, "baz", &val));
+    ASSERT_EQ("new_baz", val);
+  }
+
+  // Write + flush (exercises the MANIFEST tailing thread as well).
+  ASSERT_OK(Put("foo", "after_flush"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  {
+    ReadOptions ropts;
+    ropts.verify_checksums = true;
+    std::string val;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (true) {
+      Status s = db_secondary_->Get(ropts, "foo", &val);
+      if (s.ok() && val == "after_flush") break;
+      ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+          << "Timed out waiting for secondary to catch up after flush";
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  }
+
+  // Shut down the tailing loop cleanly.
+  // DB::Close() sets shutting_down_ which causes KeepCatchUpWithPrimary
+  // to exit.  After that we join the thread and delete the secondary.
+  ASSERT_OK(db_secondary_->Close());
+  t.join();
+  CloseSecondary();
+}
+
+// Readahead hides the fd from SetBlockingRead(), so tailing must fail early.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryRejectsReadahead) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.max_open_files = -1;
+  opts2.memtable_as_log_index = true;
+  opts2.log_readahead_size = 1 << 20;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  // Returns instead of tailing forever.
+  secondary->KeepCatchUpWithPrimary();
+
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "k0", &value));
+  ASSERT_EQ("v0", value);
+
+  ASSERT_OK(db_secondary_->Close());
+  CloseSecondary();
+}
+
+// The MANIFEST tailing thread must install the Version produced by a flush
+// on the primary; otherwise the new SST never shows up in cfd->current().
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryInstallsFlushedVersion) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  opts2.disable_auto_compactions = true;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  const auto l0_file_count = [&]() {
+    std::vector<std::vector<FileMetaData>> metadata;
+    secondary->TEST_GetFilesMetaData(db_secondary_->DefaultColumnFamily(),
+                                     &metadata);
+    return metadata.empty() ? size_t{0} : metadata[0].size();
+  };
+  const size_t base_l0 = l0_file_count();
+
+  // Switch MANIFEST. The comparator record precedes the initial SST list.
+  Reopen(options);
+  EventCounter installed;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:ManifestRecordApplied", [&](void*) {
+        std::string value;
+        EXPECT_OK(db_secondary_->Get(ReadOptions(), "k0", &value));
+        EXPECT_EQ("v0", value);
+        if (l0_file_count() > base_l0) {
+          installed.Notify();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  ASSERT_OK(Put("k1", "v1"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  const bool saw_new_version =
+      installed.WaitForAtLeast(1, std::chrono::seconds(20));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  Status close_s = db_secondary_->Close();
+  t.join();
+  CloseSecondary();
+  EXPECT_OK(close_s);
+  ASSERT_TRUE(saw_new_version);
+}
+
+// The MANIFEST thread must not publish a sequence number that the WAL thread has
+// not reached: an iterator opened then would see a part of the next batch.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryManifestWaitsForWAL) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  CreateAndReopenWithCF({"pikachu"}, options);
+  options.max_open_files = -1;
+  OpenSecondaryWithColumnFamilies({"pikachu"}, options);
+  DBImplSecondary* secondary = db_secondary_full();
+  const SequenceNumber opened_seq = secondary->GetLatestSequenceNumber();
+  ASSERT_OK(Put(1, "k", "v"));
+  ASSERT_OK(Put(0, "k", "v"));
+  ASSERT_OK(Flush(0));  // its MANIFEST record is ahead of the WAL thread
+
+  std::atomic<bool> first{true};
+  SequenceNumber seq_before_wal = 0;
+  SyncPoint::GetInstance()->SetCallBack("DBImplSecondary::KeepCatchUp:WALReadSucceeded", [&](void*) {
+    if (!first.exchange(false)) return;
+    for (int i = 0; i < 50 && secondary->GetLatestSequenceNumber() == opened_seq; ++i) {
+      env_->SleepForMicroseconds(10 * 1000);
+    }
+    seq_before_wal = secondary->GetLatestSequenceNumber();
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+  std::vector<LiveFileMetaData> files;
+  for (int i = 0; i < 2000 && files.empty(); ++i) {
+    env_->SleepForMicroseconds(10 * 1000);
+    db_secondary_->GetLiveFilesMetaData(&files);
+  }
+  secondary->StopCatchUpWithPrimary();
+  t.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(secondary->GetCatchUpExitStatus());
+  ASSERT_FALSE(first);
+  ASSERT_EQ(opened_seq, seq_before_wal);
+  ASSERT_EQ(1U, files.size());
+  ASSERT_EQ(db_->GetLatestSequenceNumber(), secondary->GetLatestSequenceNumber());
+  for (auto* handle : handles_secondary_) {
+    std::string value;
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), handle, "k", &value));
+    ASSERT_EQ("v", value);
+  }
+}
+
+// The WAL thread must not skip purged WALs and publish newer records before the
+// MANIFEST thread has installed the SSTs flushed from them.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryPurgedWALWaitsForManifest) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  Options opts2 = options;
+  opts2.max_open_files = -1;
+  for (bool stop_while_waiting : {false, true}) {
+    SCOPED_TRACE(stop_while_waiting);
+    ASSERT_OK(Put("k", "old"));
+    OpenSecondary(opts2);
+    DBImplSecondary* secondary = db_secondary_full();
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("k", "new"));  // in a WAL that the secondary never opens
+    ASSERT_OK(Flush());
+    ASSERT_OK(Put("other", "v"));
+
+    // Hold the MANIFEST thread until the WAL thread has found the gap.
+    std::atomic<bool> release{false};
+    SyncPoint::GetInstance()->SetCallBack("DBImplSecondary::KeepCatchUp:ManifestRecordRead", [&](void*) {
+      while (!release) env_->SleepForMicroseconds(1000);
+    });
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBImplSecondary::KeepCatchUp:WaitForManifest", "PurgedWALWaitsForManifest:Check"}});
+    SyncPoint::GetInstance()->EnableProcessing();
+    std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+    TEST_SYNC_POINT("PurgedWALWaitsForManifest:Check");
+    env_->SleepForMicroseconds(100 * 1000);
+    std::string value;
+    ASSERT_TRUE(db_secondary_->Get(ReadOptions(), "other", &value).IsNotFound());
+    if (stop_while_waiting) {
+      std::thread stop([secondary]() { secondary->StopCatchUpWithPrimary(); });
+      env_->SleepForMicroseconds(100 * 1000);
+      release = true;
+      stop.join();
+      t.join();
+      SyncPoint::GetInstance()->DisableProcessing();
+      ASSERT_OK(secondary->GetCatchUpExitStatus());
+      ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    } else {
+      release = true;
+      for (int i = 0; i < 2000 && !db_secondary_->Get(ReadOptions(), "other", &value).ok(); ++i) {
+        env_->SleepForMicroseconds(1000);
+      }
+      ASSERT_OK(db_secondary_->Get(ReadOptions(), "k", &value));
+      ASSERT_EQ("new", value);
+      secondary->StopCatchUpWithPrimary();
+      t.join();
+      SyncPoint::GetInstance()->DisableProcessing();
+      ASSERT_OK(secondary->GetCatchUpExitStatus());
+    }
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency({});
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), "k", &value));
+    ASSERT_EQ("new", value);
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), "other", &value));
+    ASSERT_EQ("v", value);
+    CloseSecondary();
+    ASSERT_OK(Delete("other"));
+  }
+}
+
+// An ingested file takes a sequence number that never appears in the WAL.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryIngestedFile) {
+  for (bool switch_manifest : {false, true}) {
+    SCOPED_TRACE(switch_manifest);
+    Options options;
+    options.env = env_;
+    options.memtable_as_log_index = true;
+    if (switch_manifest) options.max_manifest_file_size = 1;
+    Reopen(options);
+    ASSERT_OK(Put("k", "old"));
+    ASSERT_OK(Flush());
+    Options opts2 = options;
+    opts2.max_open_files = -1;
+    OpenSecondary(opts2);
+    ASSERT_OK(Put("other", "v"));  // no overlap, so ingestion does not flush it
+
+    const std::string file = dbname_ + "/ingest.sst";
+    SstFileWriter writer(EnvOptions(), options);
+    ASSERT_OK(writer.Open(file));
+    ASSERT_OK(writer.Put("k", "ingested"));
+    ASSERT_OK(writer.Finish());
+    const SequenceNumber seq = db_->GetLatestSequenceNumber();
+    ASSERT_OK(db_->IngestExternalFile({file}, IngestExternalFileOptions()));
+    ASSERT_EQ(seq + 1, db_->GetLatestSequenceNumber());
+    if (switch_manifest) {
+      ASSERT_OK(Flush());  // the new MANIFEST has the ingested file in its snapshot
+    }
+
+    DBImplSecondary* secondary = db_secondary_full();
+    std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+    std::string value;
+    for (int i = 0; i < 2000 && value != "ingested"; ++i) {
+      env_->SleepForMicroseconds(10 * 1000);
+      ASSERT_OK(db_secondary_->Get(ReadOptions(), "k", &value));
+    }
+    secondary->StopCatchUpWithPrimary();
+    t.join();
+    ASSERT_OK(secondary->GetCatchUpExitStatus());
+    ASSERT_EQ("ingested", value);
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), "other", &value));
+    ASSERT_EQ("v", value);
+    CloseSecondary();
+  }
+}
+
+// A MANIFEST record that was read but not applied before the stop is not lost.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryStopWhileWaitingForWAL) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  Options opts2 = options;
+  opts2.max_open_files = -1;
+  size_t num_files = 0;
+  for (bool keep : {false, true}) {
+    SCOPED_TRACE(keep);
+    OpenSecondary(opts2);
+    DBImplSecondary* secondary = db_secondary_full();
+    ASSERT_OK(Put("a", "v"));
+    ASSERT_OK(Put("b", "v"));
+    ASSERT_OK(Flush());
+    ++num_files;
+    const auto count_files = [&]() {
+      std::vector<LiveFileMetaData> files;
+      db_secondary_->GetLiveFilesMetaData(&files);
+      return files.size();
+    };
+
+    // Hold the first WAL record until the stop, so that "b" is not replayed.
+    std::atomic<bool> stopping{false};
+    SyncPoint::GetInstance()->LoadDependency(
+        {{"DBImplSecondary::KeepCatchUp:WaitForWal", "StopWhileWaitingForWAL:Stop"}});
+    SyncPoint::GetInstance()->SetCallBack("DBImplSecondary::KeepCatchUp:WALReadSucceeded", [&](void*) {
+      while (!stopping) env_->SleepForMicroseconds(1000);
+      env_->SleepForMicroseconds(100 * 1000);
+    });
+    SyncPoint::GetInstance()->EnableProcessing();
+    std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+    TEST_SYNC_POINT("StopWhileWaitingForWAL:Stop");
+    stopping = true;
+    secondary->StopCatchUpWithPrimary();
+    t.join();
+    SyncPoint::GetInstance()->DisableProcessing();
+    SyncPoint::GetInstance()->ClearAllCallBacks();
+    SyncPoint::GetInstance()->LoadDependency({});
+    ASSERT_OK(secondary->GetCatchUpExitStatus());
+    ASSERT_EQ(num_files - 1, count_files());
+
+    if (keep) {
+      std::thread t2([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+      for (int i = 0; i < 2000 && count_files() < num_files; ++i) {
+        env_->SleepForMicroseconds(10 * 1000);
+      }
+      secondary->StopCatchUpWithPrimary();
+      t2.join();
+      ASSERT_OK(secondary->GetCatchUpExitStatus());
+    } else {
+      ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+    }
+    ASSERT_EQ(num_files, count_files());
+    std::string value;
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), "b", &value));
+    ASSERT_EQ("v", value);
+    CloseSecondary();
+  }
+}
+
+// With max_open_files == -1 the secondary must open new SSTs when it installs
+// them, so that they stay readable after the primary deletes them.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryReadsSstDeletedByPrimary) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v"));
+  ASSERT_OK(Flush());
+
+  Options opts2 = options;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+  const auto num_files = [&]() {
+    std::vector<LiveFileMetaData> metadata;
+    db_secondary_->GetLiveFilesMetaData(&metadata);
+    return metadata.size();
+  };
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack("TableCache::GetTableReader:0", [&](void*) {
+    // Self-deadlocks if the secondary opens a table while holding its mutex.
+    secondary->TEST_LockMutex();
+    secondary->TEST_UnlockMutex();
+  });
+  SyncPoint::GetInstance()->EnableProcessing();
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  for (int i = 1; i <= 4; ++i) {
+    ASSERT_OK(Put("k" + std::to_string(i), "v"));
+    ASSERT_OK(Flush());
+  }
+  for (int i = 0; i < 2000 && num_files() < 5; ++i) {
+    env_->SleepForMicroseconds(10 * 1000);
+  }
+  secondary->StopCatchUpWithPrimary();
+  t.join();
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  ASSERT_OK(secondary->GetCatchUpExitStatus());
+  ASSERT_EQ(5U, num_files());
+
+  std::vector<LiveFileMetaData> old_files;
+  db_secondary_->GetLiveFilesMetaData(&old_files);
+  // Rewrite the files. A trivial move would keep them.
+  CompactRangeOptions cro;
+  cro.bottommost_level_compaction = BottommostLevelCompaction::kForce;
+  ASSERT_OK(db_->CompactRange(cro, nullptr, nullptr));
+  for (const auto& f : old_files) {
+    ASSERT_TRUE(env_->FileExists(f.db_path + f.name).IsNotFound());
+  }
+  for (int i = 0; i <= 4; ++i) {
+    std::string value;
+    ASSERT_OK(db_secondary_->Get(ReadOptions(), "k" + std::to_string(i), &value));
+    ASSERT_EQ("v", value);
+  }
+  CloseSecondary();
+}
+
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryReturnsOnCancelBackgroundWork) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v"));
+
+  Options opts2 = options;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+  EventCounter exited;
+  std::thread t([&]() {
+    secondary->KeepCatchUpWithPrimary();
+    exited.Notify();
+  });
+  env_->SleepForMicroseconds(100 * 1000);
+  CancelAllBackgroundWork(db_secondary_, /*wait=*/false);
+  const bool returned = exited.WaitForAtLeast(1, std::chrono::seconds(10));
+  secondary->StopCatchUpWithPrimary();
+  t.join();
+  CloseSecondary();
+  ASSERT_TRUE(returned);
+}
+
+// Multiple WALs can accumulate while the secondary is not tailing.  All of
+// them must be replayed in log-number order; keeping only the newest reader
+// would silently drop the intermediate WALs' records.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryWALBacklog) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  options.avoid_flush_during_recovery = true;
+  options.avoid_flush_during_shutdown = true;
+  options.disable_auto_compactions = true;
+  Reopen(options);
+  ASSERT_OK(Put("seed", "seed"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  // Leave unflushed data in WAL A, then reopen the primary so that a newer
+  // WAL B exists while A is still on disk and unread by the secondary.
+  ASSERT_OK(Put("wal_a", "va"));
+  Close();
+  Reopen(options);
+  ASSERT_OK(Put("wal_b", "vb"));
+
+  const auto has_value = [&](const std::string& key,
+                             const std::string& expected) {
+    std::string value;
+    Status s = db_secondary_->Get(ReadOptions(), key, &value);
+    return s.ok() && value == expected;
+  };
+
+  EventCounter caught_up;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:WALRecordApplied", [&](void*) {
+        if (has_value("wal_a", "va") && has_value("wal_b", "vb")) {
+          caught_up.Notify();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  const bool saw_all = caught_up.WaitForAtLeast(1, std::chrono::seconds(20));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  Status close_s = db_secondary_->Close();
+  t.join();
+  CloseSecondary();
+  EXPECT_OK(close_s);
+  ASSERT_TRUE(saw_all);
+}
+
+// A MANIFEST read error must stop the loop instead of being mistaken for EOF
+// (which would leave it spinning forever).
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryStopsOnManifestError) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  EventCounter exited;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:ManifestReadFailed", [](void* arg) {
+        auto* s = static_cast<Status*>(arg);
+        if (s != nullptr && s->ok()) {
+          *s = Status::Corruption("injected manifest corruption");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:Exit", [&](void*) { exited.Notify(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  const bool did_exit = exited.WaitForAtLeast(1, std::chrono::seconds(20));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  Status close_s = db_secondary_->Close();
+  t.join();
+  CloseSecondary();
+  EXPECT_OK(close_s);
+  ASSERT_TRUE(did_exit);
+}
+
+// A WAL purged by the primary (PathNotFound) must not terminate the WAL
+// thread; tailing has to continue and pick up later writes.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryToleratesPurgedWAL) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  std::atomic<bool> injected{false};
+  EventCounter purged;
+  EventCounter caught_up;
+  const auto has_value = [&](const std::string& key,
+                             const std::string& expected) {
+    std::string value;
+    Status s = db_secondary_->Get(ReadOptions(), key, &value);
+    return s.ok() && value == expected;
+  };
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:WALReadFailed", [&](void* arg) {
+        auto* s = static_cast<Status*>(arg);
+        if (s != nullptr && s->ok() && !injected.exchange(true)) {
+          *s = Status::PathNotFound("injected purged WAL");
+          purged.Notify();
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:WALRecordApplied", [&](void*) {
+        if (has_value("after_purge", "v1")) {
+          caught_up.Notify();
+        }
+      });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  const bool saw_purge = purged.WaitForAtLeast(1, std::chrono::seconds(20));
+  ASSERT_OK(Put("after_purge", "v1"));
+  const bool saw_after_purge =
+      caught_up.WaitForAtLeast(1, std::chrono::seconds(20));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  Status close_s = db_secondary_->Close();
+  t.join();
+  CloseSecondary();
+  EXPECT_OK(close_s);
+  ASSERT_TRUE(saw_purge);
+  ASSERT_TRUE(saw_after_purge);
+}
+
+// An unrecoverable WAL error reported during a successful read must fail
+// before the record is applied, so no partial/corrupt data is exposed.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryFailsBeforeApplyingCorruptWAL) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  std::atomic<bool> injected{false};
+  EventCounter exited;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:WALReadSucceeded", [&](void* arg) {
+        auto* s = static_cast<Status*>(arg);
+        if (s != nullptr && s->ok() && !injected.exchange(true)) {
+          *s = Status::Corruption("injected WAL corruption");
+        }
+      });
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:Exit", [&](void*) { exited.Notify(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::thread t([secondary]() { secondary->KeepCatchUpWithPrimary(); });
+
+  ASSERT_OK(Put("k1", "v1"));
+  const bool did_exit = exited.WaitForAtLeast(1, std::chrono::seconds(20));
+
+  std::string value;
+  const bool k1_visible =
+      db_secondary_->Get(ReadOptions(), "k1", &value).ok();
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  Status close_s = db_secondary_->Close();
+  t.join();
+  CloseSecondary();
+  EXPECT_OK(close_s);
+  ASSERT_TRUE(did_exit);
+  ASSERT_FALSE(k1_visible);
+}
+
+// StopCatchUpWithPrimary() must stop the loop without closing the DB.
+TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryStop) {
+  Options options;
+  options.env = env_;
+  options.memtable_as_log_index = true;
+  Reopen(options);
+  ASSERT_OK(Put("k0", "v0"));
+  ASSERT_OK(dbfull()->Flush(FlushOptions()));
+
+  Options opts2;
+  opts2.env = env_;
+  opts2.memtable_as_log_index = true;
+  opts2.max_open_files = -1;
+  OpenSecondary(opts2);
+  DBImplSecondary* secondary = db_secondary_full();
+
+  EventCounter applied;
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+  SyncPoint::GetInstance()->SetCallBack(
+      "DBImplSecondary::KeepCatchUp:WALRecordApplied",
+      [&](void*) { applied.Notify(); });
+  SyncPoint::GetInstance()->EnableProcessing();
+
+  std::atomic<bool> tailing_done{false};
+  std::thread t([&]() {
+    secondary->KeepCatchUpWithPrimary();
+    tailing_done.store(true);
+  });
+
+  ASSERT_OK(Put("k1", "v1"));
+  const bool saw_apply = applied.WaitForAtLeast(1, std::chrono::seconds(20));
+
+  SyncPoint::GetInstance()->DisableProcessing();
+  SyncPoint::GetInstance()->ClearAllCallBacks();
+
+  secondary->StopCatchUpWithPrimary();
+  t.join();
+  ASSERT_TRUE(saw_apply);
+  ASSERT_TRUE(tailing_done.load());
+
+  // The secondary stays usable after stopping the tailing loop.
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "k1", &value));
+  ASSERT_EQ("v1", value);
+
+  ASSERT_OK(db_secondary_->Close());
+  CloseSecondary();
 }
 
 }  // namespace ROCKSDB_NAMESPACE

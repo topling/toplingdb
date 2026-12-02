@@ -1792,6 +1792,19 @@ class ReactiveVersionSet : public VersionSet {
       Status* manifest_read_status,
       std::unordered_set<ColumnFamilyData*>* cfds_changed);
 
+  // If CURRENT names another MANIFEST than `current` reads, open it. Otherwise
+  // leave *new_reader null. Only does file I/O and does not need the DB mutex.
+  Status OpenManifestIfSwitched(log::Reader::Reporter* reporter,
+                                log::Reader* current,
+                                std::unique_ptr<log::FragmentBufferedReader>* new_reader,
+                                uint64_t* new_manifest_number);
+
+  // Swap in a reader from OpenManifestIfSwitched(). REQUIRES: DB mutex held,
+  // except during Recover().
+  void InstallManifest(uint64_t new_manifest_number,
+                       std::unique_ptr<log::FragmentBufferedReader>* new_reader,
+                       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);
+
   Status Recover(const std::vector<ColumnFamilyDescriptor>& column_families,
                  std::unique_ptr<log::FragmentBufferedReader>* manifest_reader,
                  std::unique_ptr<log::Reader::Reporter>* manifest_reporter,
@@ -1802,12 +1815,15 @@ class ReactiveVersionSet : public VersionSet {
 
   std::vector<VersionEdit>& replay_buffer();
 
+  ManifestTailer* manifest_tailer() { return manifest_tailer_.get(); }
+
  protected:
   // REQUIRES db mutex
   Status ApplyOneVersionEditToBuilder(
       VersionEdit& edit, std::unordered_set<ColumnFamilyData*>* cfds_changed,
       VersionEdit* version_edit);
 
+ public:
   Status MaybeSwitchManifest(
       log::Reader::Reporter* reporter,
       std::unique_ptr<log::FragmentBufferedReader>* manifest_reader);

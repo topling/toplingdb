@@ -7866,26 +7866,24 @@ Status ReactiveVersionSet::ReadAndApply(
   return s;
 }
 
-Status ReactiveVersionSet::MaybeSwitchManifest(
-    log::Reader::Reporter* reporter,
-    std::unique_ptr<log::FragmentBufferedReader>* manifest_reader) {
-  assert(manifest_reader != nullptr);
+Status ReactiveVersionSet::OpenManifestIfSwitched(
+    log::Reader::Reporter* reporter, log::Reader* current,
+    std::unique_ptr<log::FragmentBufferedReader>* new_reader,
+    uint64_t* new_manifest_number) {
+  assert(new_reader != nullptr);
   Status s;
   std::string manifest_path;
   s = GetCurrentManifestPath(dbname_, fs_.get(), &manifest_path,
-                             &manifest_file_number_);
+                             new_manifest_number);
   if (!s.ok()) {
     return s;
   }
   std::unique_ptr<FSSequentialFile> manifest_file;
-  if (manifest_reader->get() != nullptr &&
-      manifest_reader->get()->file()->file_name() == manifest_path) {
+  if (current != nullptr && current->file()->file_name() == manifest_path) {
     // CURRENT points to the same MANIFEST as before, no need to switch
     // MANIFEST.
     return s;
   }
-  assert(nullptr == manifest_reader->get() ||
-         manifest_reader->get()->file()->file_name() != manifest_path);
   s = fs_->FileExists(manifest_path, IOOptions(), nullptr);
   if (s.IsNotFound()) {
     return Status::TryAgain(
@@ -7911,15 +7909,10 @@ Status ReactiveVersionSet::MaybeSwitchManifest(
     manifest_file_reader.reset(new SequentialFileReader(
         std::move(manifest_file), manifest_path,
         db_options_->log_readahead_size, io_tracer_, db_options_->listeners));
-    manifest_reader->reset(new log::FragmentBufferedReader(
+    new_reader->reset(new log::FragmentBufferedReader(
         nullptr, std::move(manifest_file_reader), reporter, true /* checksum */,
         0 /* log_number */));
-    MaybeInitManifestReader(*manifest_reader->get(), fs_.get(), manifest_path);
-    ROCKS_LOG_INFO(db_options_->info_log, "Switched to new manifest: %s\n",
-                   manifest_path.c_str());
-    if (manifest_tailer_) {
-      manifest_tailer_->PrepareToReadNewManifest();
-    }
+    MaybeInitManifestReader(*new_reader->get(), fs_.get(), manifest_path);
   } else if (s.IsPathNotFound()) {
     // This can happen if the primary switches to a new MANIFEST after the
     // secondary reads the CURRENT file but before the secondary actually tries
@@ -7927,6 +7920,33 @@ Status ReactiveVersionSet::MaybeSwitchManifest(
     s = Status::TryAgain(
         "The primary may have switched to a new MANIFEST and deleted the old "
         "one.");
+  }
+  return s;
+}
+
+void ReactiveVersionSet::InstallManifest(
+    uint64_t new_manifest_number,
+    std::unique_ptr<log::FragmentBufferedReader>* new_reader,
+    std::unique_ptr<log::FragmentBufferedReader>* manifest_reader) {
+  manifest_file_number_ = new_manifest_number;
+  manifest_reader->swap(*new_reader);
+  ROCKS_LOG_INFO(db_options_->info_log, "Switched to new manifest: %s\n",
+                 manifest_reader->get()->file()->file_name().c_str());
+  if (manifest_tailer_) {
+    manifest_tailer_->PrepareToReadNewManifest();
+  }
+}
+
+Status ReactiveVersionSet::MaybeSwitchManifest(
+    log::Reader::Reporter* reporter,
+    std::unique_ptr<log::FragmentBufferedReader>* manifest_reader) {
+  assert(manifest_reader != nullptr);
+  std::unique_ptr<log::FragmentBufferedReader> new_reader;
+  uint64_t new_manifest_number = 0;
+  Status s = OpenManifestIfSwitched(reporter, manifest_reader->get(),
+                                    &new_reader, &new_manifest_number);
+  if (s.ok() && new_reader) {
+    InstallManifest(new_manifest_number, &new_reader, manifest_reader);
   }
   return s;
 }

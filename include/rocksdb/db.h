@@ -287,8 +287,11 @@ class DB : public CacheAlignedNewDelete {
   // to specify default column family. The default column family name is
   // 'default' and it's stored in ROCKSDB_NAMESPACE::kDefaultColumnFamilyName
   //
-  // Column families created by the primary after the secondary instance starts
-  // are currently ignored by the secondary instance.  Column families opened
+  // The secondary instance does not support column families that are created or
+  // dropped dynamically, reopen it to follow such changes.  Column families
+  // created by the primary after the secondary instance starts are ignored by
+  // the secondary instance, even if they reuse the name of a dropped one.
+  // Column families opened
   // by secondary and dropped by the primary will be dropped by secondary as
   // well (on next invocation of TryCatchUpWithPrimary()). However the user
   // of the secondary instance can still access the data of such dropped column

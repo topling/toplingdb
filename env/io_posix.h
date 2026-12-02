@@ -254,6 +254,7 @@ class PosixSequentialFile : public FSSequentialFile {
                                   char* scratch, IODebugContext* dbg) override;
   virtual IOStatus Skip(uint64_t n) override;
   virtual IOStatus InvalidateCache(size_t offset, size_t length) override;
+  virtual IOStatus SetBlockingRead(bool enable) override;
   virtual bool use_direct_io() const override { return use_direct_io_; }
   virtual size_t GetRequiredBufferAlignment() const override {
     return logical_sector_size_;

@@ -755,6 +755,14 @@ class FSSequentialFile {
   // open.
   virtual Temperature GetTemperature() const { return Temperature::kUnknown; }
 
+  // Sets the persistent per-file blocking mode on a tailing filesystem.  Off
+  // by default, so ordinary reads return EOF at the tail.  Turning it off
+  // also wakes any reader already blocked.  Unsupported filesystems return
+  // NotSupported, which callers may ignore.
+  virtual IOStatus SetBlockingRead(bool /*enable*/) {
+    return IOStatus::NotSupported("SetBlockingRead");
+  }
+
   // If you're adding methods here, remember to add them to
   // SequentialFileWrapper too.
 };
@@ -1637,6 +1645,9 @@ class FSSequentialFileWrapper : public FSSequentialFile {
   }
   Temperature GetTemperature() const override {
     return target_->GetTemperature();
+  }
+  IOStatus SetBlockingRead(bool enable) override {
+    return target_->SetBlockingRead(enable);
   }
 
  private:

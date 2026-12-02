@@ -37,6 +37,7 @@
 #include "port/port.h"
 #include "port/stack_trace.h"
 #include "rocksdb/slice.h"
+#include "rocksdb/tailing_fuse_ioctl.h"
 #include "test_util/sync_point.h"
 #include "util/autovector.h"
 #include "util/coding.h"
@@ -321,6 +322,26 @@ IOStatus PosixSequentialFile::InvalidateCache(size_t offset, size_t length) {
     }
   }
   return IOStatus::OK();
+#endif
+}
+
+IOStatus PosixSequentialFile::SetBlockingRead(bool enable) {
+#ifdef OS_LINUX
+  const unsigned int cmd = enable ? IOCTL_FUSE_TAILING_READ_ON
+                                  : IOCTL_FUSE_TAILING_READ_OFF;
+  if (ioctl(fd_, cmd, 0) == 0) {
+    return IOStatus::OK();
+  }
+  // Not a tailing-fuse file, or the filesystem does not implement ioctls.
+  if (errno == ENOTTY || errno == EINVAL || errno == ENOSYS) {
+    return IOStatus::OK();
+  }
+  return IOError(
+      enable ? "While enabling blocking read" : "While disabling blocking read",
+      filename_, errno);
+#else
+  (void)enable;
+  return IOStatus::NotSupported("SetBlockingRead");
 #endif
 }
 

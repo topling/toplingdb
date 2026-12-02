@@ -136,19 +136,27 @@ void Writer::InitReaderMmap(FileSystem& fs, size_t mmap_size) {
   TERARK_VERIFY_S(insert_ok, "%s is registered", fname_);
 }
 
-IOStatus Writer::InitManifestRawFormat() {
+IOStatus Writer::InitManifestRawFormat(FileSystem& fs) {
   assert(mmap_reader_ == nullptr);
   assert(log_offset_ == nullptr);
+  fname_ = dest_->file_name();
+  fs_ = &fs;
   mmap_reader_ = ReadonlyFileMmap::NewDummy(SIZE_MAX);
   log_offset_ = std::make_shared<uint64_t>(0);
-  memtable_as_log_index_ = true;
   IOStatus s = dest_->Append(Slice(kManifestRawMagic, kManifestRawMagicSize),
                              0, Env::IO_TOTAL);
   if (s.ok()) {
-    *log_offset_ = kManifestRawMagicSize;
     s = dest_->Flush();
   }
-  return s;
+  if (!s.ok()) {
+    return s;
+  }
+  *log_offset_ = kManifestRawMagicSize;
+  memtable_as_log_index_ = true;
+  std::lock_guard<std::mutex> lk(g_mtx);
+  auto [iter, insert_ok] = g_reg.insert(this);
+  TERARK_VERIFY_S(insert_ok, "%s is registered", fname_);
+  return IOStatus::OK();
 }
 
 IOStatus Writer::AddRecord(const Slice& slice,

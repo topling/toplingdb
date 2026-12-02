@@ -383,9 +383,14 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
         nullptr, tmp_set.Contains(FileType::kDescriptorFile),
         tmp_set.Contains(FileType::kDescriptorFile)));
     log::Writer log(std::move(file_writer), 0, false);
+    if (immutable_db_options_.memtable_as_log_index) {
+      s = log.InitManifestRawFormat(*fs_);
+    }
     std::string record;
     new_db.EncodeTo(&record);
-    s = log.AddRecord(record);
+    if (s.ok()) {
+      s = log.AddRecord(record);
+    }
     if (s.ok()) {
       s = SyncManifest(&immutable_db_options_, log.file());
     }

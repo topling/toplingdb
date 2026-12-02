@@ -121,6 +121,13 @@ Status GetFileChecksumsFromManifest(Env* src_env, const std::string& abs_path,
   reporter.status_ptr = &s;
   log::Reader reader(nullptr, std::move(file_reader), &reporter,
                      true /* checksum */, 0 /* log_number */);
+  auto fs = src_env->GetFileSystem();
+  bool raw_manifest = false;
+  if (log::Reader::IsManifestRawFormat(*fs, abs_path, &raw_manifest).ok() &&
+      raw_manifest) {
+    reader.InitSetMemTableAsLogIndex(*fs);
+    reader.SeekToFileOffset(log::kManifestRawMagicSize).PermitUncheckedError();
+  }
   FileChecksumRetriever retriever(read_options, manifest_file_size,
                                   *checksum_list);
   retriever.Iterate(reader, &s);

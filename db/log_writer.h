@@ -118,7 +118,7 @@ class Writer {
   }
   auto get_log_offset_ptr() const { return log_offset_; }
   void InitReaderMmap(FileSystem& fs, size_t mmap_size);
-  IOStatus InitManifestRawFormat();
+  IOStatus InitManifestRawFormat(FileSystem& fs);
   auto& mmap_reader() const { return mmap_reader_; }
   class WriterKeyCompare; friend class WriterKeyCompare;
 

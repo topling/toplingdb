@@ -97,6 +97,15 @@ InitUdfa(LevelFilesBrief*, const Comparator* user_cmp);
 __attribute__((weak)) int
 FindFileInRangeUdfa(const LevelFilesBrief&, const Slice& key);
 
+static void MaybeInitManifestReader(log::Reader& reader, FileSystem* fs,
+                                    const std::string& manifest_path) {
+  bool raw = false;
+  if (log::Reader::IsManifestRawFormat(*fs, manifest_path, &raw).ok() && raw) {
+    reader.InitSetMemTableAsLogIndex(*fs);
+    reader.SeekToFileOffset(log::kManifestRawMagicSize).PermitUncheckedError();
+  }
+}
+
 namespace {
 
 #if defined(_MSC_VER) /* Visual Studio */
@@ -5840,8 +5849,17 @@ Status VersionSet::ProcessManifestWrites(
             tmp_set.Contains(FileType::kDescriptorFile)));
         descriptor_log_.reset(
             new log::Writer(std::move(file_writer), 0, false));
-        s = WriteCurrentStateToManifest(curr_state, wal_additions,
-                                        descriptor_log_.get(), io_s);
+        if (db_options_->memtable_as_log_index) {
+          io_s = descriptor_log_->InitManifestRawFormat(*fs_);
+          if (!io_s.ok()) {
+            s = io_s;
+            manifest_io_status = io_s;
+          }
+        }
+        if (s.ok()) {
+          s = WriteCurrentStateToManifest(curr_state, wal_additions,
+                                          descriptor_log_.get(), io_s);
+        }
       } else {
         manifest_io_status = io_s;
         s = io_s;
@@ -6383,6 +6401,7 @@ Status VersionSet::Recover(
     reporter.status = &log_read_status;
     log::Reader reader(nullptr, std::move(manifest_file_reader), &reporter,
                        true /* checksum */, 0 /* log_number */);
+    MaybeInitManifestReader(reader, fs_.get(), manifest_path);
     VersionEditHandler handler(
         read_only, column_families, const_cast<VersionSet*>(this),
         /*track_missing_files=*/false, no_error_if_files_missing, io_tracer_,
@@ -6558,6 +6577,7 @@ Status VersionSet::TryRecoverFromOneManifest(
   reporter.status = &s;
   log::Reader reader(nullptr, std::move(manifest_file_reader), &reporter,
                      /*checksum=*/true, /*log_num=*/0);
+  MaybeInitManifestReader(reader, fs_.get(), manifest_path);
   VersionEditHandlerPointInTime handler_pit(
       read_only, column_families, const_cast<VersionSet*>(this), io_tracer_,
       read_options, EpochNumberRequirement::kMightMissing);
@@ -6624,6 +6644,7 @@ Status VersionSet::ListColumnFamiliesFromManifest(
   reporter.status = &s;
   log::Reader reader(nullptr, std::move(file_reader), &reporter,
                      true /* checksum */, 0 /* log_number */);
+  MaybeInitManifestReader(reader, fs, manifest_path);
 
   ListColumnFamiliesHandler handler(read_options);
   handler.Iterate(reader, &s);
@@ -6859,6 +6880,8 @@ Status VersionSet::DumpManifest(
     reporter.status = &s;
     log::Reader reader(nullptr, std::move(file_reader), &reporter,
                        true /* checksum */, 0 /* log_number */);
+    MaybeInitManifestReader(reader, options.env->GetFileSystem().get(),
+                            dscname);
     handler.Iterate(reader, &s);
   }
 
@@ -7891,6 +7914,7 @@ Status ReactiveVersionSet::MaybeSwitchManifest(
     manifest_reader->reset(new log::FragmentBufferedReader(
         nullptr, std::move(manifest_file_reader), reporter, true /* checksum */,
         0 /* log_number */));
+    MaybeInitManifestReader(*manifest_reader->get(), fs_.get(), manifest_path);
     ROCKS_LOG_INFO(db_options_->info_log, "Switched to new manifest: %s\n",
                    manifest_path.c_str());
     if (manifest_tailer_) {

@@ -17,6 +17,7 @@
 #include "db/version_edit.h"
 #include "logging/logging.h"
 #include "monitoring/persistent_stats_history.h"
+#include "rocksdb/preproc.h"
 #include "util/udt_util.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -453,6 +454,10 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
       if (cfd->IsDropped()) {
         continue;
       }
+      if (finalize_cfds_ != nullptr &&
+          finalize_cfds_->find(cfd) == finalize_cfds_->end()) {
+        continue;
+      }
       assert(cfd->initialized());
       VersionEdit edit;
       *s = MaybeCreateVersion(edit, cfd, /*force_create_version=*/true);
@@ -464,8 +469,8 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
   if (s->ok()) {
     version_set_->manifest_file_size_ = reader.GetReadOffset();
     assert(version_set_->manifest_file_size_ > 0);
-    version_set_->next_file_number_.store(version_edit_params_.GetNextFile() +
-                                          1);
+    // A concurrent WAL thread may already have marked a newer number used.
+    version_set_->MarkFileNumberUsed(version_edit_params_.GetNextFile());
     SequenceNumber last_seq = version_edit_params_.GetLastSequence();
     assert(last_seq != kMaxSequenceNumber);
     if (last_seq != kMaxSequenceNumber &&
@@ -494,10 +499,19 @@ void VersionEditHandler::CheckIterationResult(const log::Reader& reader,
 
 ColumnFamilyData* VersionEditHandler::CreateCfAndInit(
     const ColumnFamilyOptions& cf_options, const VersionEdit& edit) {
+  ColumnFamilyData* cfd = TryCreateCfAndInit(cf_options, edit);
+  assert(cfd != nullptr);
+  return cfd;
+}
+
+ColumnFamilyData* VersionEditHandler::TryCreateCfAndInit(
+    const ColumnFamilyOptions& cf_options, const VersionEdit& edit) {
   uint32_t cf_id = edit.GetColumnFamily();
   ColumnFamilyData* cfd =
       version_set_->CreateColumnFamily(cf_options, read_options_, &edit);
-  assert(cfd != nullptr);
+  if (cfd == nullptr) {
+    return nullptr;
+  }
   cfd->set_initialized();
   assert(builders_.find(cf_id) == builders_.end());
   builders_.emplace(cf_id,
@@ -994,6 +1008,58 @@ Status ManifestTailer::Initialize() {
   return s;
 }
 
+Status ManifestTailer::ApplyOneManifestRecord(
+    Slice& record, std::unordered_set<ColumnFamilyData*>* cfds_changed,
+    log::Reader* manifest_reader) {
+  assert(cfds_changed != nullptr);
+  assert(manifest_reader != nullptr);
+  // The caller owns the set; do not leave stale pointers behind for a later
+  // ReadAndApply().
+  ROCKSDB_SCOPE_EXIT(cfds_changed_.clear());
+
+  Status s = Initialize();
+  if (!s.ok()) return s;
+
+  VersionEdit edit;
+  s = edit.DecodeFrom(record);
+  if (!s.ok()) return s;
+
+  auto& read_buffer = GetReadBuffer();
+  s = read_buffer.AddEdit(&edit);
+  if (!s.ok()) return s;
+
+  bool applied = false;
+  if (edit.IsInAtomicGroup()) {
+    if (read_buffer.IsFull()) {
+      for (auto& e : read_buffer.replay_buffer()) {
+        ColumnFamilyData* cfd_inner = nullptr;
+        s = ApplyVersionEdit(e, &cfd_inner);
+        if (!s.ok()) return s;
+        if (cfd_inner && !cfd_inner->IsDropped()) {
+          cfds_changed->insert(cfd_inner);
+        }
+      }
+      read_buffer.Clear();
+      applied = true;
+    }
+  } else {
+    ColumnFamilyData* cfd = nullptr;
+    s = ApplyVersionEdit(edit, &cfd);
+    if (!s.ok()) return s;
+    if (cfd && !cfd->IsDropped()) {
+      cfds_changed->insert(cfd);
+    }
+    applied = true;
+  }
+
+  if (applied) {
+    finalize_cfds_ = cfds_changed;
+    CheckIterationResult(*manifest_reader, &s);
+    finalize_cfds_ = nullptr;
+  }
+  return s;
+}
+
 Status ManifestTailer::ApplyVersionEdit(VersionEdit& edit,
                                         ColumnFamilyData** cfd) {
   Status s = VersionEditHandler::ApplyVersionEdit(edit, cfd);
@@ -1018,7 +1084,26 @@ Status ManifestTailer::OnColumnFamilyAdd(VersionEdit& edit,
   assert(cfd);
   *cfd = tmp_cfd;
   if (!tmp_cfd) {
-    // For now, ignore new column families created after Recover() succeeds.
+    // Best effort: the MANIFEST does not carry the CF options, so create the
+    // new column family with default options and register it.
+    //
+    // This races with the WAL thread.  The primary may append WAL records for
+    // the CF before the secondary applies this CF-add record; those records
+    // are dropped because the CF is still unknown, so the secondary is
+    // temporarily inconsistent.  The window is transient: once the primary
+    // flushes/converts the memtable, the MANIFEST record that installs the
+    // flushed Version brings the secondary back to a consistent state.
+    ColumnFamilyOptions cf_options;
+    if (edit.GetColumnFamilyName() == kPersistentStatsColumnFamilyName) {
+      OptimizeForPersistentStats(&cf_options);
+    }
+    tmp_cfd = TryCreateCfAndInit(cf_options, edit);
+    if (tmp_cfd == nullptr) {
+      column_families_not_found_.emplace(edit.GetColumnFamily(),
+                                         edit.GetColumnFamilyName());
+      return Status::OK();
+    }
+    *cfd = tmp_cfd;
     return Status::OK();
   }
   auto builder_iter = builders_.find(edit.GetColumnFamily());

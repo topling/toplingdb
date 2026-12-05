@@ -13,6 +13,7 @@
 #pragma once
 
 #include "rocksdb/rocksdb_namespace.h"
+#include <stddef.h>
 #include <stdint.h>
 
 namespace ROCKSDB_NAMESPACE {
@@ -59,6 +60,10 @@ enum RecordType {
 constexpr int kMaxRecordType = kRecyclableUserDefinedTimestampSizeType;
 
 constexpr unsigned int kBlockSize = 32768;
+
+constexpr char kRawLogPrefix[] = "ToplingDB-RAWLOG";
+constexpr size_t kRawLogPrefixSize = sizeof(kRawLogPrefix) - 1;
+static_assert(kRawLogPrefixSize == 16, "raw log prefix must be 16 bytes");
 
 // Header is checksum (4 bytes), length (2 bytes), type (1 byte)
 constexpr int kHeaderSize = 4 + 2 + 1;

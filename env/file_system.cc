@@ -324,4 +324,11 @@ boost::intrusive_ptr<ReadonlyFileMmap> ReadonlyFileMmap::New
   return fmap;
 }
 
+boost::intrusive_ptr<ReadonlyFileMmap> ReadonlyFileMmap::NewDummy(size_t size) {
+  auto* p = new ReadonlyFileMmap(PrivateCons());
+  p->size_ = size;
+  p->fileno = 0;
+  return p;
+}
+
 }  // namespace ROCKSDB_NAMESPACE

@@ -153,6 +153,9 @@ std::vector<std::string> ListLeftovers(const Options& options,
   } reporter;
   auto input = std::make_unique<SequentialFileReader>(std::move(file), manifest);
   log::Reader reader(nullptr, std::move(input), &reporter, true, 0);
+  bool raw = false;
+  EXPECT_OK(log::Reader::IsMemTableAsLogIndexFile(*env->GetFileSystem(), manifest, &raw));
+  if (raw) reader.InitSetMemTableAsLogIndex(*env->GetFileSystem());
   std::map<uint32_t, std::set<uint64_t>> registered;
   auto apply = [&](const VersionEdit& edit) {
     const uint32_t cf = edit.GetColumnFamily();
@@ -211,7 +214,7 @@ bool ReadPublishedSeqFile(const std::string& dbname, PublishedSeqOnDisk* out) {
 
 // Mirrors DBImpl::PublishedWalRecordStart: the published offset of the
 // log-index kind is a record's content start, the seek target is its record
-// start, one raw header earlier.
+// start, one raw header earlier (after the raw log prefix).
 uint64_t PublishedRecordStart(uint64_t offset, uint32_t kind) {
   if (kind == 2) {
     return offset >= sizeof(log::RawRecHeader) ? offset - sizeof(log::RawRecHeader) : 0;
@@ -6465,16 +6468,16 @@ TEST_F(DBCsppCrashSafeTest, WriteCommittedLogIndexPrepareAtFileStart) {
   ASSERT_OK(txn->Put("k", "v"));
   ASSERT_OK(txn->Prepare());
 
-  // The prepare is the first record of the file. In the log-index coordinate a
-  // record position is the end of its raw header, which is legal and must not
-  // be mistaken for "no position".
+  // The prepare is the first record after the raw log prefix. In the
+  // log-index coordinate a record position is the end of its raw header,
+  // which is legal and must not be mistaken for "no position".
   PublishedSeqOnDisk rec;
   ASSERT_TRUE(ReadPublishedSeqFile(dbname_, &rec));
   ASSERT_EQ(rec.wal_offset_kind, 2U);
-  ASSERT_EQ(rec.wal_offset, sizeof(log::RawRecHeader));
+  ASSERT_EQ(rec.wal_offset, log::kRawLogPrefixSize + sizeof(log::RawRecHeader));
   uint64_t off = 0;
   ASSERT_EQ(impl->TEST_FindMinPendingPos(&off), rec.wal_number);
-  ASSERT_EQ(off, sizeof(log::RawRecHeader));
+  ASSERT_EQ(off, log::kRawLogPrefixSize + sizeof(log::RawRecHeader));
   ASSERT_OK(txn->Rollback());
   delete txn;
   delete txn_db;
@@ -6725,8 +6728,8 @@ TEST_F(CrashChild, DISABLED_WriteCommittedFastRecovery) {
 }
 
 // The prepare is the first record of the log-index WAL, so its position is
-// sizeof(log::RawRecHeader): a legal record position that must not be read as
-// "no position" when the recovery seeks to it.
+// kRawLogPrefixSize + sizeof(log::RawRecHeader): a legal record position that
+// must not be read as "no position" when the recovery seeks to it.
 TEST_F(CrashChild, DISABLED_WriteCommittedLogIndexPendingPrepare) {
   Options options = BaseCrashSafeOptions(dbname_, true, true);
   TransactionDBOptions txn_opts;
@@ -7130,8 +7133,9 @@ TEST_F(DBCsppCrashSafeTest, WritePreparedSkipsLogsBeforePendingPrepare) {
     PublishedSeqOnDisk rec;
     ASSERT_TRUE(ReadPublishedSeqFile(dbname_, &rec));
     // The prepare is the first record of the new WAL, so the cursor sits at
-    // the very beginning of that log.
-    ASSERT_EQ(PublishedRecordStart(rec.wal_offset, rec.wal_offset_kind), 0U);
+    // the very beginning of that log's records (after the raw log prefix).
+    const uint64_t first_record = rec.wal_offset_kind == 2 ? log::kRawLogPrefixSize : 0;
+    ASSERT_EQ(PublishedRecordStart(rec.wal_offset, rec.wal_offset_kind), first_record);
     std::atomic<int> seeks{0};
     std::atomic<int> replayed{0};
     SyncPoint::GetInstance()->SetCallBack(
@@ -7570,9 +7574,10 @@ TEST_F(DBCsppCrashSafeTest, WriteCommittedSkipsWholeWalBeforeCursor) {
 }
 
 // The prepare is the first record of the log-index WAL. Its published offset
-// is sizeof(log::RawRecHeader), which is a legal record position and must not
-// be read as "no position": recovery seeks to 0 and replays from the record
-// itself, so the prepared transaction is rebuilt.
+// is kRawLogPrefixSize + sizeof(log::RawRecHeader), which is a legal record
+// position and must not be read as "no position": recovery seeks to
+// kRawLogPrefixSize and replays from the record itself, so the prepared
+// transaction is rebuilt.
 TEST_F(DBCsppCrashSafeTest, WriteCommittedLogIndexFirstRecordPrepareIsRecovered) {
   Close();
   Options options = BaseCrashSafeOptions(dbname_, true, true);
@@ -7582,7 +7587,7 @@ TEST_F(DBCsppCrashSafeTest, WriteCommittedLogIndexFirstRecordPrepareIsRecovered)
   PublishedSeqOnDisk rec;
   ASSERT_TRUE(ReadPublishedSeqFile(dbname_, &rec));
   ASSERT_EQ(rec.wal_offset_kind, 2U);
-  ASSERT_EQ(rec.wal_offset, sizeof(log::RawRecHeader));
+  ASSERT_EQ(rec.wal_offset, log::kRawLogPrefixSize + sizeof(log::RawRecHeader));
 
   std::atomic<uint64_t> seek_off{1};
   std::atomic<int> seeks{0};
@@ -7603,7 +7608,7 @@ TEST_F(DBCsppCrashSafeTest, WriteCommittedLogIndexFirstRecordPrepareIsRecovered)
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
   ASSERT_EQ(seeks.load(), 1);
-  ASSERT_EQ(seek_off.load(), 0U);
+  ASSERT_EQ(seek_off.load(), log::kRawLogPrefixSize);
   ASSERT_EQ(replayed.load(), 2);
   std::string v;
   ASSERT_OK(txn_db->Get(ReadOptions(), "after", &v));

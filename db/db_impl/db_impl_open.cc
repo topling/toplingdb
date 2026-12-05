@@ -383,9 +383,14 @@ Status DBImpl::NewDB(std::vector<std::string>* new_filenames) {
         nullptr, tmp_set.Contains(FileType::kDescriptorFile),
         tmp_set.Contains(FileType::kDescriptorFile)));
     log::Writer log(std::move(file_writer), 0, false);
+    if (immutable_db_options_.memtable_as_log_index) {
+      s = log.InitManifestRawFormat(*fs_);
+    }
     std::string record;
     new_db.EncodeTo(&record);
-    s = log.AddRecord(record);
+    if (s.ok()) {
+      s = log.AddRecord(record);
+    }
     if (s.ok()) {
       s = SyncManifest(&immutable_db_options_, log.file());
     }
@@ -2755,9 +2760,11 @@ IOStatus DBImpl::CreateWAL(uint64_t log_file_num, uint64_t recycle_log_number,
                                immutable_db_options_.manual_wal_flush,
                                immutable_db_options_.wal_compression);
     if (immutable_db_options_.memtable_as_log_index) {
-      (*new_log)->InitReaderMmap(*fs_, GetMaxTotalWalSize() + 8*1024*1024);
+      io_s = (*new_log)->InitReaderMmap(*fs_, GetMaxTotalWalSize() + 8*1024*1024);
     }
-    io_s = (*new_log)->AddCompressionTypeRecord();
+    if (io_s.ok()) {
+      io_s = (*new_log)->AddCompressionTypeRecord();
+    }
   }
   return io_s;
 }

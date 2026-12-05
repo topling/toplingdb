@@ -112,7 +112,7 @@ IOStatus Writer::Close() {
   return s;
 }
 
-void Writer::InitReaderMmap(FileSystem& fs, size_t mmap_size) {
+IOStatus Writer::InitReaderMmap(FileSystem& fs, size_t mmap_size) {
   auto& fname = dest_->file_name();
   if (mmap_size > (8ull<<40)) {
     fprintf(stderr,
@@ -123,17 +123,49 @@ void Writer::InitReaderMmap(FileSystem& fs, size_t mmap_size) {
   if (0 == mmap_size) {
     mmap_size = size_t(1) << 30; // 1G
   }
+  fname_ = fname;
+  fs_ = &fs;
+  IOStatus ios =
+      dest_->Append(Slice(kRawLogPrefix, kRawLogPrefixSize), 0, Env::IO_TOTAL);
+  if (ios.ok()) {
+    ios = dest_->Flush();
+  }
+  if (!ios.ok()) {
+    return ios;
+  }
   auto s = ReadonlyFileMmap::New(&mmap_reader_, fs, log_number_, fname, mmap_size);
   TERARK_VERIFY_S(s.ok(), "mmap size %zd for %s, %s", mmap_size, fname, s.ToString());
   TERARK_VERIFY_GE(mmap_reader_->size_, mmap_size);
-  fname_ = fname;
-  fs_ = &fs;
-  log_offset_ = std::make_shared<uint64_t>(0);
+  log_offset_ = std::make_shared<uint64_t>(kRawLogPrefixSize);
   mmap_reader_->tail_pos = log_offset_;
   memtable_as_log_index_ = true;
   std::lock_guard<std::mutex> lk(g_mtx);
   auto [iter, insert_ok] = g_reg.insert(this);
   TERARK_VERIFY_S(insert_ok, "%s is registered", fname_);
+  return IOStatus::OK();
+}
+
+IOStatus Writer::InitManifestRawFormat(FileSystem& fs) {
+  assert(mmap_reader_ == nullptr);
+  assert(log_offset_ == nullptr);
+  fname_ = dest_->file_name();
+  fs_ = &fs;
+  mmap_reader_ = ReadonlyFileMmap::NewDummy(SIZE_MAX);
+  log_offset_ = std::make_shared<uint64_t>(0);
+  IOStatus s = dest_->Append(Slice(kRawLogPrefix, kRawLogPrefixSize),
+                             0, Env::IO_TOTAL);
+  if (s.ok()) {
+    s = dest_->Flush();
+  }
+  if (!s.ok()) {
+    return s;
+  }
+  *log_offset_ = kRawLogPrefixSize;
+  memtable_as_log_index_ = true;
+  std::lock_guard<std::mutex> lk(g_mtx);
+  auto [iter, insert_ok] = g_reg.insert(this);
+  TERARK_VERIFY_S(insert_ok, "%s is registered", fname_);
+  return IOStatus::OK();
 }
 
 IOStatus Writer::AddRecord(const Slice& slice,

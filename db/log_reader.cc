@@ -67,6 +67,13 @@ void Reader::InitSetMemTableAsLogIndex(FileSystem& fs) {
   wal_writer_offset_ = GetLogWriterFileOffset(fs, file_->file_name());
   delete[] backing_store_; // we do not use it
   backing_store_ = nullptr;
+  IOStatus s = file_->Skip(kRawLogPrefixSize);
+  if (!s.ok()) {
+    read_error_ = true;
+    ReportDrop(kRawLogPrefixSize, s);
+    return;
+  }
+  end_of_buffer_offset_ = kRawLogPrefixSize;
 }
 
 IOStatus Reader::SeekToFileOffset(uint64_t file_offset) {
@@ -79,8 +86,12 @@ IOStatus Reader::SeekToFileOffset(uint64_t file_offset) {
   last_record_offset_ = 0;
   eof_offset_ = 0;
   if (memtable_as_log_index_) {
-    if (file_offset > 0) {
-      io_s = file_->Skip(file_offset);
+    if (file_offset < end_of_buffer_offset_) {
+      return IOStatus::InvalidArgument(
+          "SeekToFileOffset cannot rewind a log-index reader");
+    }
+    if (file_offset > end_of_buffer_offset_) {
+      io_s = file_->Skip(file_offset - end_of_buffer_offset_);
       if (!io_s.ok()) {
         return io_s;
       }
@@ -126,20 +137,15 @@ IOStatus Reader::IsMemTableAsLogIndexFile
   if (!ios.ok()) {
     return ios;
   }
-  RawRecHeader header;
+  char buf[kRawLogPrefixSize];
   Slice data;
-  ios = file->Read(sizeof(header), fopt.io_options, &data, (char*)&header, &dbg);
+  ios = file->Read(kRawLogPrefixSize, fopt.io_options, &data, buf, &dbg);
   if (!ios.ok()) {
     return ios;
   }
-  // Short/empty file: do not CRC uninitialized stack bytes.
-  if (data.size() != sizeof(header)) {
-    *result = false;
-    return IOStatus::OK();
-  }
-  auto computed = crc32c::Value(header.hbytes, sizeof(header.hbytes));
-  *result = computed == header.header_checksum;
-  return ios;
+  *result = data.size() == kRawLogPrefixSize &&
+            memcmp(data.data(), kRawLogPrefix, kRawLogPrefixSize) == 0;
+  return IOStatus::OK();
 }
 
 RecordType
@@ -274,7 +280,6 @@ bool Reader::ReadRecord(Slice* record, std::string* scratch,
       record->clear(); // to fast fail user code
       return false;
     }
-    assert(!record->empty());
     ROCKSDB_ASSERT_EQ(t, kFullType);
     if (record_checksum != nullptr) {
       *record_checksum = XXH3_64bits(record->data(), record->size());

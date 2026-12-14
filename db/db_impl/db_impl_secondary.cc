@@ -1054,78 +1054,75 @@ void DBImplSecondary::KeepCatchUpWithPrimary() {
   }
   {
     InstrumentedMutexLock lock_guard(&mutex_);
-    enable_blocking_read_locked();
+    manifest_reader_->SetBlockingRead(true);
+    for (auto& entry : log_readers_) {
+      entry.second->reader_->SetBlockingRead(true);
+    }
   }
   // --- MANIFEST reader thread ---
   auto manifest_worker = [&]() {
     const auto& log = immutable_db_options_.info_log;
     auto* reactive_vs = static_cast_with_check<ReactiveVersionSet>(versions_.get());
     ManifestTailer* manifest_tailer = reactive_vs->manifest_tailer();
-    std::string enabled_manifest;
+    std::string enabled_manifest = manifest_reader_->file()->file_name();
     while (!stop_requested()) {
-      // Mutates manifest_reader_; serialize with the apply phase.
-      Status rs;
-      {
-        InstrumentedMutexLock lock_guard(&mutex_);
-        if (stop_requested()) {
-          break;
-        }
-        rs = reactive_vs->MaybeSwitchManifest(manifest_reader_->GetReporter(),
-                                              &manifest_reader_);
-        if (rs.ok()) {
-          std::string cur = manifest_reader_->file()->file_name();
-          if (cur != enabled_manifest) {
-            manifest_reader_->file()->file()->SetBlockingRead(true)
-                .PermitUncheckedError();
-            enabled_manifest = std::move(cur);
-          }
-        }
+      std::unordered_set<ColumnFamilyData*> m_cfds;
+      mutex_.Lock();
+      if (stop_requested()) {
+        mutex_.Unlock();
+        break;
       }
-      if (!rs.ok()) {
-        if (rs.IsTryAgain()) {
+      Status s = reactive_vs->MaybeSwitchManifest(manifest_reader_->GetReporter(),
+                                                  &manifest_reader_);
+      if (!s.ok()) {
+        mutex_.Unlock();
+        if (s.IsTryAgain()) {
           std::this_thread::sleep_for(std::chrono::milliseconds(1));
           continue;
         }
-        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest I/O: %s",
-                        rs.ToString().c_str());
-        set_tailing_error(rs);
+        set_tailing_error(s);
         break;
       }
-      Slice record;
-      std::string scratch;
-      bool manifest_read_ok = manifest_reader_->ReadRecord(&record, &scratch);
-      if (!manifest_read_ok) {
-        TEST_SYNC_POINT_CALLBACK(
-            "DBImplSecondary::KeepCatchUp:ManifestReadFailed",
-            manifest_reader_status_.get());
-      }
-      // ReadRecord may report corruption and still return a record.
-      if (!manifest_reader_status_->ok()) {
-        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest read: %s",
-                        manifest_reader_status_->ToString().c_str());
-        set_tailing_error(*manifest_reader_status_);
-        manifest_reader_status_->PermitUncheckedError();
-        break;
-      }
-      if (!manifest_read_ok) {
-        // Blocks at EOF on tailing-fuse; otherwise back off.
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        continue;
-      }
-
-      std::unordered_set<ColumnFamilyData*> m_cfds;
-      mutex_.Lock();
-      // Only Close() invalidates versions_.
-      if (shutting_down_.load(std::memory_order_acquire)) {
+      if (enabled_manifest != manifest_reader_->file()->file_name()) {
+        // A new MANIFEST starts with a multi-record snapshot. Replay it to
+        // non-blocking EOF under mutex_ before publishing any SuperVersion.
+        manifest_tailer->GetUpdatedColumnFamilies().clear();
+        manifest_tailer->Iterate(*manifest_reader_, manifest_reader_status_.get());
+        s = manifest_tailer->status();
+        if (s.ok()) {
+          m_cfds.swap(manifest_tailer->GetUpdatedColumnFamilies());
+          enabled_manifest = manifest_reader_->file()->file_name();
+          manifest_reader_->SetBlockingRead(true);
+        }
+      } else {
         mutex_.Unlock();
-        break;
+        Slice record;
+        std::string scratch;
+        bool read_ok = manifest_reader_->ReadRecord(&record, &scratch);
+        if (!read_ok) {
+          TEST_SYNC_POINT_CALLBACK(
+              "DBImplSecondary::KeepCatchUp:ManifestReadFailed",
+              manifest_reader_status_.get());
+        }
+        // ReadRecord may report corruption and still return a record.
+        if (!manifest_reader_status_->ok()) {
+          set_tailing_error(*manifest_reader_status_);
+          break;
+        }
+        if (!read_ok) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          continue;
+        }
+        mutex_.Lock();
+        if (shutting_down_.load(std::memory_order_acquire)) {
+          mutex_.Unlock();
+          break;
+        }
+        s = manifest_tailer->ApplyOneManifestRecord(record, &m_cfds, manifest_reader_.get());
       }
-      Status s = manifest_tailer->ApplyOneManifestRecord(
-          record, &m_cfds, manifest_reader_.get());
       if (!s.ok()) {
         mutex_.Unlock();
-        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest apply: %s",
-                        s.ToString().c_str());
+        ROCKS_LOG_ERROR(log, "KeepCatchUp manifest apply: %s", s.ToString().c_str());
         set_tailing_error(s);
         break;
       }

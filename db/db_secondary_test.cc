@@ -1919,11 +1919,16 @@ TEST_F(DBSecondaryTest, KeepCatchUpWithPrimaryInstallsFlushedVersion) {
   };
   const size_t base_l0 = l0_file_count();
 
+  // Switch MANIFEST. The comparator record precedes the initial SST list.
+  Reopen(options);
   EventCounter installed;
   SyncPoint::GetInstance()->DisableProcessing();
   SyncPoint::GetInstance()->ClearAllCallBacks();
   SyncPoint::GetInstance()->SetCallBack(
       "DBImplSecondary::KeepCatchUp:ManifestRecordApplied", [&](void*) {
+        std::string value;
+        EXPECT_OK(db_secondary_->Get(ReadOptions(), "k0", &value));
+        EXPECT_EQ("v0", value);
         if (l0_file_count() > base_l0) {
           installed.Notify();
         }

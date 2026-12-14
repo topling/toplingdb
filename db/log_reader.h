@@ -10,6 +10,7 @@
 #pragma once
 #include <stdint.h>
 
+#include <atomic>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -115,6 +116,12 @@ class Reader {
 
   SequentialFileReader* file() { return file_.get(); }
 
+  // Stop may disable blocking while the reader is waiting for data.
+  void SetBlockingRead(bool enable) {
+    IOStatus s = file_->file()->SetBlockingRead(enable);
+    blocking_read_.store(s.ok() && enable, std::memory_order_relaxed);
+  }
+
   Reporter* GetReporter() const { return reporter_; }
 
   uint64_t GetLogNumber() const { return log_number_; }
@@ -141,6 +148,7 @@ class Reader {
   bool eof_;         // Last Read() indicated EOF by returning < kBlockSize
   bool read_error_;  // Error occurred while reading from file
   bool memtable_as_log_index_ = false;
+  std::atomic<bool> blocking_read_{false};
   std::shared_ptr<uint64_t> wal_writer_offset_;
   RecordType ReadRawRec(Slice* record, WALRecoveryMode wal_recovery_mode);
 

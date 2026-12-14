@@ -150,27 +150,38 @@ IOStatus Reader::IsMemTableAsLogIndexFile
 
 RecordType
 Reader::ReadRawRec(Slice* record, WALRecoveryMode wal_recovery_mode) {
+  if (read_error_) return kZeroType;
 ReadNextRecord:
   assert(memtable_as_log_index_);
   constexpr size_t MinBufMem = TERARK_IF_DEBUG(32, kBlockSize);
   auto& bufmem = uncompressed_record_;
-  auto writer_pos = wal_writer_offset_ ? * wal_writer_offset_ : UINT64_MAX;
-  if (buffer_.size() < sizeof(RawRecHeader)) {
-    size_t old_remain = buffer_.size();
-    memmove(bufmem.data(), buffer_.data(), old_remain);
-    if (bufmem.size() < MinBufMem) {
-      bufmem.resize(MinBufMem);
+  // At the live tail a zero-length read would bypass the blocking fd.
+  const bool blocking = blocking_read_.load(std::memory_order_relaxed);
+  const auto writer_pos = !blocking && wal_writer_offset_ ? *wal_writer_offset_ : UINT64_MAX;
+  auto read_more = [&](size_t need) {
+    const size_t kept = buffer_.size();
+    if (kept && buffer_.data() != bufmem.data()) {
+      memmove(bufmem.data(), buffer_.data(), kept);
     }
-    auto ptr = bufmem.data() + old_remain;
-    auto len = bufmem.size() - old_remain;
+    if (bufmem.size() < need) bufmem.resize(std::max(need, MinBufMem));
+    // fread may wait for the entire request, even after a complete record.
+    size_t len = (blocking ? need : bufmem.size()) - kept;
     if (end_of_buffer_offset_ + len > writer_pos) {
       len = writer_pos - end_of_buffer_offset_;
     }
-    buffer_.clear();
-    Status status = file_->Read(len, &buffer_, ptr, Env::IO_TOTAL);
-    end_of_buffer_offset_ += buffer_.size();
-    buffer_ = Slice(bufmem.data(), old_remain + buffer_.size());
-  }
+    Slice data;
+    Status s = file_->Read(len, &data, bufmem.data() + kept, Env::IO_TOTAL);
+    if (!s.ok()) {
+      buffer_.clear();
+      read_error_ = true;
+      ReportDrop(len, s);
+      return false;
+    }
+    end_of_buffer_offset_ += data.size();
+    buffer_ = Slice(bufmem.data(), kept + data.size());
+    return true;
+  };
+  if (buffer_.size() < sizeof(RawRecHeader) && !read_more(sizeof(RawRecHeader))) return kZeroType;
   if (buffer_.size() < sizeof(RawRecHeader)) {
     if (buffer_.size() != 0) {
       if (wal_recovery_mode == WALRecoveryMode::kAbsoluteConsistency ||
@@ -206,22 +217,7 @@ ReadNextRecord:
   }
   size_t pack_len = sizeof(RawRecHeader) + header.length;
   if (pack_len > buffer_.size()) {
-    if (buffer_.data() > bufmem.data()) {
-      memmove(bufmem.data(), buffer_.data(), buffer_.size());
-    }
-    if (bufmem.size() < pack_len) {
-      bufmem.resize(pack_len); // a huge record
-    }
-    auto cur = buffer_.size();
-    auto len = bufmem.size() - cur;
-    auto ptr = bufmem.data() + cur;
-    if (end_of_buffer_offset_ + len > writer_pos) {
-      len = writer_pos - end_of_buffer_offset_;
-    }
-    buffer_.clear();
-    Status status = file_->Read(len, &buffer_, ptr, Env::IO_TOTAL);
-    end_of_buffer_offset_ += buffer_.size();
-    buffer_ = Slice(bufmem.data(), cur + buffer_.size());
+    if (!read_more(pack_len)) return kZeroType;
     if (pack_len > buffer_.size()) {
       if (wal_recovery_mode == WALRecoveryMode::kAbsoluteConsistency ||
           wal_recovery_mode == WALRecoveryMode::kPointInTimeRecovery) {

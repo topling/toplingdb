@@ -1087,6 +1087,8 @@ Status ManifestTailer::OnColumnFamilyAdd(VersionEdit& edit,
   assert(cfd);
   *cfd = tmp_cfd;
   if (!tmp_cfd) {
+    // A snapshot repeats CF-add records for families omitted at open.
+    if (column_families_not_found_.count(edit.GetColumnFamily())) return Status::OK();
     // Best effort: the MANIFEST does not carry the CF options, so create the
     // new column family with default options and register it.
     //

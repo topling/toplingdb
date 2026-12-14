@@ -993,6 +993,25 @@ TEST_F(DBSecondaryTest, SwitchManifest) {
   range_scan_db();
 }
 
+TEST_F(DBSecondaryTest, SwitchManifestKeepsOmittedColumnFamilyClosed) {
+  Options options;
+  options.env = env_;
+  options.max_open_files = -1;
+  options.max_manifest_file_size = 1;
+  CreateAndReopenWithCF({"omitted"}, options);
+  const auto id = handles_[1]->GetID();
+  OpenSecondary(options);
+  ASSERT_EQ(nullptr, db_secondary_full()->GetColumnFamilyHandleUnlocked(id));
+
+  ASSERT_OK(Put("key", "value"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  ASSERT_EQ(nullptr, db_secondary_full()->GetColumnFamilyHandleUnlocked(id));
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "key", &value));
+  ASSERT_EQ("value", value);
+}
+
 TEST_F(DBSecondaryTest, SwitchManifestTwice) {
   Options options;
   options.env = env_;

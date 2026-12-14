@@ -85,12 +85,10 @@ Status DBImplSecondary::GetCatchUpExitStatus() {
 void DBImplSecondary::DisableBlockingRead() {
   InstrumentedMutexLock lock_guard(&mutex_);
   if (manifest_reader_) {
-    manifest_reader_->file()->file()->SetBlockingRead(false)
-        .PermitUncheckedError();
+    manifest_reader_->SetBlockingRead(false);
   }
   for (auto& entry : log_readers_) {
-    entry.second->reader_->file()->file()->SetBlockingRead(false)
-        .PermitUncheckedError();
+    entry.second->reader_->SetBlockingRead(false);
   }
 }
 
@@ -977,24 +975,13 @@ void DBImplSecondary::KeepCatchUpWithPrimary() {
     job_context.Clean();
   };
 
-  // Caller must hold mutex_.  The default is non-blocking so recovery reads
-  // return EOF; only the readers owned by this catch-up loop block.
-  auto enable_blocking_read_locked = [&]() {
-    manifest_reader_->file()->file()->SetBlockingRead(true)
-        .PermitUncheckedError();
-    for (auto& entry : log_readers_) {
-      entry.second->reader_->file()->file()->SetBlockingRead(true)
-          .PermitUncheckedError();
-    }
-  };
-
   // Caller must hold mutex_.
   auto discover_new_logs_locked = [&]() -> Status {
     std::vector<uint64_t> new_logs;
     Status s = FindNewLogNumbers(&new_logs);
     if (!s.ok()) return s;
-    bool added = false;
     for (auto new_ln : new_logs) {
+      if (log_readers_.count(new_ln)) continue;
       log::FragmentBufferedReader* r = nullptr;
       s = MaybeInitLogReader(new_ln, &r);
       if (s.IsPathNotFound()) {
@@ -1003,11 +990,7 @@ void DBImplSecondary::KeepCatchUpWithPrimary() {
       }
       if (!s.ok()) return s;
       versions_->MarkFileNumberUsed(new_ln);
-      added = true;
-    }
-    // New WAL readers are non-blocking until enabled here.
-    if (added) {
-      enable_blocking_read_locked();
+      r->SetBlockingRead(true);
     }
     return s;
   };

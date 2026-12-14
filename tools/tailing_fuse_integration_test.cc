@@ -84,6 +84,13 @@ TEST(TailingFuseIntegrationTest, StopWakesBlockedReaders) {
   const std::string wal_path = root_path + "/wal";
   const std::string secondary_path = root_path + "/db_secondary";
 
+  // A separate filesystem identity keeps the secondary from consulting the
+  // in-process writer offset, just as it would in another process.
+  struct SecondaryFS : FileSystemWrapper {
+    using FileSystemWrapper::FileSystemWrapper;
+    const char* Name() const override { return "SecondaryFS"; }
+  };
+  auto secondary_env = NewCompositeEnv(std::make_shared<SecondaryFS>(FileSystem::Default()));
   Handles h;
 
   Options options;
@@ -101,8 +108,12 @@ TEST(TailingFuseIntegrationTest, StopWakesBlockedReaders) {
   // delivered by the tailing loop rather than by open-time WAL replay.
   ASSERT_OK(h.primary->Put(WriteOptions(), "k0", "v0"));
   ASSERT_OK(h.primary->Flush(FlushOptions()));
+  // Grow the raw reader's buffer during recovery. The single short write
+  // below must become visible without another write, timeout, or Stop.
+  ASSERT_OK(h.primary->Put(WriteOptions(), "warm", std::string(4096, 'x')));
 
   Options secondary_options;
+  secondary_options.env = secondary_env.get();
   secondary_options.wal_dir = wal_path;
   secondary_options.max_open_files = -1;
   secondary_options.memtable_as_log_index = true;
@@ -112,10 +123,8 @@ TEST(TailingFuseIntegrationTest, StopWakesBlockedReaders) {
                                 &h.secondary_db));
   h.secondary = static_cast_with_check<DBImplSecondary>(h.secondary_db);
 
-  std::atomic<bool> tailing_done{false};
   h.tailing = std::thread([&]() {
     h.secondary->KeepCatchUpWithPrimary();
-    tailing_done.store(true);
   });
 
   ASSERT_OK(h.primary->Put(WriteOptions(), "k1", "v1"));
@@ -141,7 +150,7 @@ TEST(TailingFuseIntegrationTest, StopWakesBlockedReaders) {
                            Clock::now() - start)
                            .count();
   h.tailing.join();
-  ASSERT_TRUE(tailing_done.load());
+  ASSERT_OK(h.secondary->GetCatchUpExitStatus());
   std::fprintf(stderr, "StopCatchUpWithPrimary() returned in %lld ms\n",
                static_cast<long long>(stop_ms));
 

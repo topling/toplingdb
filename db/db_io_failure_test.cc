@@ -147,6 +147,71 @@ TEST_F(DBIOFailureTest, NonWritableFileSystem) {
   } while (ChangeCompactOptions());
 }
 
+TEST_F(DBIOFailureTest, RawManifestReadError) {
+  Options options = CurrentOptions();
+  options.memtable_as_log_index = true;
+  options.disable_auto_compactions = true;
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("a", "first"));
+  ASSERT_OK(Flush());
+  std::vector<std::string> files;
+  uint64_t first_flush;
+  ASSERT_OK(db_->GetLiveFiles(files, &first_flush, false));
+  ASSERT_OK(Put("b", "second"));
+  ASSERT_OK(Flush());
+  Close();
+
+  // Fail after a valid snapshot, either before or just after the next header.
+  // Accepting this as EOF would let recovery delete the second SST.
+  struct FailingFile : FSSequentialFileOwnerWrapper {
+    uint64_t remaining;
+    FailingFile(std::unique_ptr<FSSequentialFile> file, uint64_t limit)
+        : FSSequentialFileOwnerWrapper(std::move(file)), remaining(limit) {}
+    IOStatus Skip(uint64_t n) override {
+      remaining -= n;
+      return target()->Skip(n);
+    }
+    IOStatus Read(size_t n, const IOOptions& opts, Slice* result, char* buf,
+                  IODebugContext* dbg) override {
+      if (remaining == 0) {
+        result->clear();
+        return IOStatus::IOError("injected raw MANIFEST read error");
+      }
+      IOStatus s = target()->Read(std::min<uint64_t>(remaining, n), opts, result, buf, dbg);
+      remaining -= result->size();
+      return s;
+    }
+  };
+  struct FailingFS : FileSystemWrapper {
+    uint64_t limit;
+    FailingFS() : FileSystemWrapper(FileSystem::Default()) {}
+    const char* Name() const override { return "FailingFS"; }
+    IOStatus NewSequentialFile(const std::string& name, const FileOptions& opts,
+                               std::unique_ptr<FSSequentialFile>* file,
+                               IODebugContext* dbg) override {
+      IOStatus s = target()->NewSequentialFile(name, opts, file, dbg);
+      if (s.ok() && name.find("/MANIFEST-") != std::string::npos) {
+        file->reset(new FailingFile(std::move(*file), limit));
+      }
+      return s;
+    }
+  };
+  auto fs = std::make_shared<FailingFS>();
+  auto env = NewCompositeEnv(fs);
+  Options failing = options;
+  failing.env = env.get();
+  for (auto limit : {first_flush, first_flush + sizeof(log::RawRecHeader)}) {
+    fs->limit = limit;
+    DB* db = nullptr;
+    Status s = DB::Open(failing, dbname_, &db);
+    delete db;
+    EXPECT_TRUE(s.IsIOError()) << s.ToString();
+  }
+  Reopen(options);
+  ASSERT_EQ("first", Get("a"));
+  ASSERT_EQ("second", Get("b"));
+}
+
 TEST_F(DBIOFailureTest, ManifestWriteError) {
   // Test for the following problem:
   // (a) Compaction produces file F

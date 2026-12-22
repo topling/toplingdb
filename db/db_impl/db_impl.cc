@@ -5883,6 +5883,9 @@ Status DBImpl::Close() {
     }
   }
 
+  // The Easy Migrate registry holds clones of the CF handles. Release them
+  // before CloseImpl() destroys the column families.
+  MaybeForgetDB(this);
   closing_status_ = CloseImpl();
   closed_ = true;
   return closing_status_;

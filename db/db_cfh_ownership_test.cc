@@ -159,6 +159,29 @@ TEST_F(CfhChild, DISABLED_UserDestroyThenClose) {
   ::_exit(0);
 }
 
+// DB::Close() destroys the column families, so the registry must release its
+// clones first. The closed DB no longer occupies its name.
+TEST_F(CfhChild, DISABLED_ExplicitClose) {
+  DB* db = nullptr;
+  ASSERT_OK(OpenDB(dbname_, &db));
+  ColumnFamilyHandle* h = nullptr;
+  ASSERT_OK(db->CreateColumnFamily(ColumnFamilyOptions(), "c0", &h));
+  delete h;
+  ASSERT_EQ(Views(), 2U);
+  ASSERT_OK(db->Close());
+  ASSERT_EQ(Views(), 0U);
+  DB* reopened = nullptr;
+  Options options;
+  std::vector<ColumnFamilyHandle*> handles;
+  ASSERT_OK(DB::Open(options, dbname_, {{"default", options}, {"c0", options}}, &handles, &reopened));
+  delete db;  // must not unregister the reopened DB
+  ASSERT_EQ(Views(), 2U);
+  for (auto* handle : handles) delete handle;
+  delete reopened;
+  ASSERT_EQ(Views(), 0U);
+  ::_exit(0);
+}
+
 // CloseOneDB(db, true) deletes the database as well; the destructor hooks it
 // triggers must not deadlock on the repo lock.
 TEST_F(CfhChild, DISABLED_CloseOneTrue) {
@@ -408,6 +431,11 @@ TEST_F(CfhChild, DISABLED_RepoOpenFromConfig) {
 TEST(DBCfhOwnershipTest, UserDestroyThenClose) {
   const std::string path = FreshDir("cfh_user_destroy_then_close");
   ASSERT_EQ(RunChild("UserDestroyThenClose", path, WriteEasyConf(path)), 0);
+}
+
+TEST(DBCfhOwnershipTest, ExplicitClose) {
+  const std::string path = FreshDir("cfh_explicit_close");
+  ASSERT_EQ(RunChild("ExplicitClose", path, WriteEasyConf(path)), 0);
 }
 
 TEST(DBCfhOwnershipTest, CloseOneTrue) {

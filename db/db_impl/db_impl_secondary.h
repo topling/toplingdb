@@ -252,6 +252,12 @@ class DBImplSecondary : public DBImpl {
   Status MaybeInitLogReader(uint64_t log_number,
                             log::FragmentBufferedReader** log_reader);
 
+  // Remove the memtables whose WALs are older than the CF's log number, since
+  // the SSTs now hold all their data. This includes the active memtable: it may
+  // hold only a part of its WAL, and Get() would prefer its stale values to the
+  // newer ones in the SSTs. REQUIRES: mutex_ held.
+  void RemoveFlushedMemTables(ColumnFamilyData* cfd, autovector<MemTable*>* to_free);
+
   // Check if all live files exist on file system and that their file sizes
   // matche to the in-memory records. It is possible that some live files may
   // have been deleted by the primary. In this case, CheckConsistency() does

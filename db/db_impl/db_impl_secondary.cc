@@ -724,6 +724,24 @@ Status DBImplSecondary::CheckConsistency() {
                                      : Status::Corruption(corruption_messages);
 }
 
+void DBImplSecondary::RemoveFlushedMemTables(ColumnFamilyData* cfd,
+                                             autovector<MemTable*>* to_free) {
+  mutex_.AssertHeld();
+  const uint64_t log_number = cfd->GetLogNumber();
+  MemTable* mem = cfd->mem();
+  auto iter = cfd_to_current_log_.find(cfd);
+  if (iter != cfd_to_current_log_.end() && iter->second < log_number && !mem->IsEmpty()) {
+    MemTable* new_mem = cfd->ConstructNewMemtable(*cfd->GetLatestMutableCFOptions(),
+                                                  mem->GetEarliestSequenceNumber());
+    mem->SetNextLogNumber(log_number);
+    mem->ConstructFragmentedRangeTombstones();
+    cfd->imm()->Add(mem, to_free);
+    new_mem->Ref();
+    cfd->SetMemtable(new_mem);
+  }
+  cfd->imm()->RemoveOldMemTables(log_number, to_free);
+}
+
 Status DBImplSecondary::TryCatchUpWithPrimary() {
   assert(versions_.get() != nullptr);
   assert(manifest_reader_.get() != nullptr);
@@ -765,8 +783,7 @@ Status DBImplSecondary::TryCatchUpWithPrimary() {
     }
     if (s.ok()) {
       for (auto cfd : cfds_changed) {
-        cfd->imm()->RemoveOldMemTables(cfd->GetLogNumber(),
-                                       &job_context.memtables_to_free);
+        RemoveFlushedMemTables(cfd, &job_context.memtables_to_free);
         auto& sv_context = job_context.superversion_contexts.back();
         cfd->InstallSuperVersion(&sv_context, &mutex_);
         sv_context.NewSuperVersion();

@@ -907,6 +907,23 @@ TEST_F(DBSecondaryTest, PrimaryDropColumnFamily) {
   ASSERT_EQ("foo_val_1", value);
 }
 
+TEST_F(DBSecondaryTest, FlushedSstNotShadowedByPartlyReplayedMemTable) {
+  Options options;
+  options.env = env_;
+  Reopen(options);
+  ASSERT_OK(Put("k", "old"));
+  options.max_open_files = -1;
+  OpenSecondary(options);  // replays "old" into the active memtable
+
+  // The secondary skips the flushed WAL, so it gets "new" only from the SST.
+  ASSERT_OK(Put("k", "new"));
+  ASSERT_OK(Flush());
+  ASSERT_OK(db_secondary_->TryCatchUpWithPrimary());
+  std::string value;
+  ASSERT_OK(db_secondary_->Get(ReadOptions(), "k", &value));
+  ASSERT_EQ("new", value);
+}
+
 TEST_F(DBSecondaryTest, SwitchManifest) {
   Options options;
   options.env = env_;

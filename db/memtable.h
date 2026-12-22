@@ -285,6 +285,7 @@ class MemTable : public CacheAlignedNewDelete {
              bool allow_concurrent = false,
              MemTablePostProcessInfo* post_process_info = nullptr,
              void** hint = nullptr);
+  bool IsLogIndex() const { return table_->SupportMemTableAsLogIndex(); }
 
   // Used to Get value associated with key or Get Merge Operands associated
   // with key.

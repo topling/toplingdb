@@ -2918,7 +2918,7 @@ class MemTableInserter : public WriteBatch::Handler {
     // DB mutex and cause deadlock, as DB mutex is already held.
     // So we disable merge in recovery
     if (moptions->max_successive_merges > 0 && db_ != nullptr &&
-        moptions->memtable_as_log_index == false &&
+        !mem->IsLogIndex() &&
         recovering_log_number_ == 0) {
       assert(!concurrent_memtable_writes_);
       LookupKey lkey(key, sequence_);
@@ -2951,8 +2951,14 @@ class MemTableInserter : public WriteBatch::Handler {
         cf_handle = db_->DefaultColumnFamily();
       }
 
+#if defined(TOPLINGDB_WITH_WIDE_COLUMNS)
       Status get_status =
           db_->GetEntity(read_options, cf_handle, key, &existing);
+#else
+      PinnableSlice base;
+      Status get_status = db_->Get(read_options, cf_handle, key, &base);
+      existing.SetPlainValue(std::move(base));
+#endif
       if (!get_status.ok()) {
         // Failed to read a key we know exists. Store the delta in memtable.
         perform_merge = false;
@@ -2973,7 +2979,7 @@ class MemTableInserter : public WriteBatch::Handler {
           // value.
           merge_status = MergeHelper::TimedFullMerge(
               merge_operator, key, MergeHelper::kPlainBaseValue,
-              WideColumnsHelper::GetDefaultColumn(columns), {value},
+              WideColumnsHelper::GetDefaultColumn(columns), {get_real_value(value)},
               moptions->info_log, moptions->statistics,
               SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
@@ -2984,7 +2990,7 @@ class MemTableInserter : public WriteBatch::Handler {
           // value.
           merge_status = MergeHelper::TimedFullMerge(
               merge_operator, key, MergeHelper::kWideBaseValue, columns,
-              {value}, moptions->info_log, moptions->statistics,
+              {get_real_value(value)}, moptions->info_log, moptions->statistics,
               SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
@@ -3008,7 +3014,14 @@ class MemTableInserter : public WriteBatch::Handler {
             ret_status = mem->Add(sequence_, new_value_type, key, new_value,
                                   &merged_kv_prot_info);
           } else {
-            ret_status = mem->Add(sequence_, new_value_type, key, new_value,
+            Slice mem_value = new_value;
+            KeyValuePassMemTable kv_pmt;
+            if (memtable_as_log_index_) {
+              kv_pmt = *(KeyValuePassMemTable*)value.data_;
+              kv_pmt.value = new_value;
+              mem_value = Slice((char*)&kv_pmt, sizeof(kv_pmt));
+            }
+            ret_status = mem->Add(sequence_, new_value_type, key, mem_value,
                                   nullptr /* kv_prot_info */);
           }
         }

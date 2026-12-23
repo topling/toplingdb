@@ -430,8 +430,7 @@ endif
 # 2. zstd lib is included in libterark-zbs
 # 3. we alway use ZSTD
 CXXFLAGS += -DZSTD \
-  -I${TOPLING_CORE_DIR}/3rdparty/zstd/zstd \
-  -I${TOPLING_CORE_DIR}/3rdparty/zstd/zstd/dictBuilder
+  -I${TOPLING_CORE_DIR}/3rdparty/zstd/zstd/lib
 
 CXXFLAGS += \
   -I${TOPLING_CORE_DIR}/src \

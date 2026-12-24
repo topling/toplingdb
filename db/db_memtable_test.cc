@@ -431,6 +431,35 @@ TEST_F(DBMemTableTest, BatchHintWithMerge) {
   ASSERT_EQ("0,1,2,3,4,5", Get("m"));
 }
 
+TEST_F(DBMemTableTest, BatchHintWithInplaceUpdate) {
+  for (bool callback : {false, true}) {
+    Options options = CurrentOptions();
+    options.inplace_update_support = true;
+    options.allow_concurrent_memtable_write = false;
+    if (callback) {
+      options.memtable_as_log_index = false;  // not supported
+      options.inplace_callback = [](char*, uint32_t*, Slice delta,
+                                    std::string* merged) {
+        merged->assign(delta.data(), delta.size());
+        return UpdateStatus::UPDATED;
+      };
+    }
+    if (g_cspp_fac) options.memtable_factory = g_cspp_fac;
+    DestroyAndReopen(options);
+    ASSERT_OK(Put("a", "0"));
+    ASSERT_OK(Flush());
+    WriteBatch batch;
+    ASSERT_OK(batch.Delete("x"));
+    ASSERT_OK(batch.Put("a", "1"));  // not in memtable
+    ASSERT_OK(batch.Delete("y"));
+    ASSERT_OK(batch.Put("a", "2"));  // in memtable
+    ASSERT_OK(batch.Delete("z"));
+    ASSERT_OK(db_->Write(WriteOptions(), &batch));
+    ASSERT_EQ("2", Get("a"));
+    ASSERT_EQ("NOT_FOUND", Get("z"));
+  }
+}
+
 }  // namespace ROCKSDB_NAMESPACE
 
 int main(int argc, char** argv) {

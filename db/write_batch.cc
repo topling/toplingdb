@@ -2463,6 +2463,13 @@ class MemTableInserter : public WriteBatch::Handler {
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);
+    if (hint_per_batch_ && moptions->inplace_update_support) {
+      // Update() and UpdateCallback() insert without hint, unpin the token
+      // pinned by hint first
+      void*& hint = GetHintMap()[mem];
+      mem->FinishHint(hint);
+      hint = nullptr;
+    }
     if (LIKELY(!moptions->inplace_update_support)) {
       Status add_status =
           mem->Add(sequence_, value_type, key, value, kv_prot_info,

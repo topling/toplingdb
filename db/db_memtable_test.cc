@@ -12,6 +12,7 @@
 #include "port/stack_trace.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
+#include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -406,6 +407,28 @@ TEST_F(DBMemTableTest, ColumnFamilyId) {
         cf, static_cast<MockMemTableRepFactory*>(options.memtable_factory.get())
                 ->GetLastColumnFamilyId());
   }
+}
+
+// The hint of a batch pins the writer token of the memtable.
+TEST_F(DBMemTableTest, BatchHintWithMerge) {
+  Options options = CurrentOptions();
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.max_successive_merges = 2;
+  if (g_cspp_fac) options.memtable_factory = g_cspp_fac;
+  DestroyAndReopen(options);
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("a", "1"));
+  ASSERT_OK(batch.Merge("m", "0"));
+  ASSERT_OK(batch.Put("b", "2"));
+  for (int i = 1; i < 6; i++) {  // more than max_successive_merges
+    ASSERT_OK(batch.Merge("m", std::to_string(i)));
+  }
+  ASSERT_OK(batch.Put("c", "3"));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  ASSERT_EQ("1", Get("a"));
+  ASSERT_EQ("2", Get("b"));
+  ASSERT_EQ("3", Get("c"));
+  ASSERT_EQ("0,1,2,3,4,5", Get("m"));
 }
 
 }  // namespace ROCKSDB_NAMESPACE

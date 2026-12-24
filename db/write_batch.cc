@@ -2932,7 +2932,13 @@ class MemTableInserter : public WriteBatch::Handler {
       }
     }
 
+    void** hint = hint_per_batch_ ? &GetHintMap()[mem] : nullptr;
     if (perform_merge) {
+      if (hint != nullptr) {
+        // Get() may use the token pinned by hint, unpin it first
+        mem->FinishHint(*hint);
+        *hint = nullptr;
+      }
       // 1) Get the existing value. Use the wide column APIs to make sure we
       // don't lose any columns in the process.
       PinnableWideColumns existing;
@@ -3012,7 +3018,7 @@ class MemTableInserter : public WriteBatch::Handler {
             merged_kv_prot_info.UpdateV(value, new_value);
             merged_kv_prot_info.UpdateO(kTypeMerge, new_value_type);
             ret_status = mem->Add(sequence_, new_value_type, key, new_value,
-                                  &merged_kv_prot_info);
+                                  &merged_kv_prot_info, false, nullptr, hint);
           } else {
             Slice mem_value = new_value;
             KeyValuePassMemTable kv_pmt;
@@ -3022,7 +3028,8 @@ class MemTableInserter : public WriteBatch::Handler {
               mem_value = Slice((char*)&kv_pmt, sizeof(kv_pmt));
             }
             ret_status = mem->Add(sequence_, new_value_type, key, mem_value,
-                                  nullptr /* kv_prot_info */);
+                                  nullptr /* kv_prot_info */, false, nullptr,
+                                  hint);
           }
         }
       }
@@ -3036,11 +3043,12 @@ class MemTableInserter : public WriteBatch::Handler {
             kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
         ret_status =
             mem->Add(sequence_, kTypeMerge, key, value, &mem_kv_prot_info,
-                     concurrent_memtable_writes_, get_post_process_info(mem));
+                     concurrent_memtable_writes_, get_post_process_info(mem),
+                     hint);
       } else {
         ret_status = mem->Add(
             sequence_, kTypeMerge, key, value, nullptr /* kv_prot_info */,
-            concurrent_memtable_writes_, get_post_process_info(mem));
+            concurrent_memtable_writes_, get_post_process_info(mem), hint);
       }
     }
 

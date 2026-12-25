@@ -958,6 +958,7 @@ struct DBOptions {
   // format. This selects the reader format, not the memtable format. Replaying
   // a classic WAL directly into log-index memtables returns NotSupported;
   // reopen with memtable_as_log_index=false and flush before switching.
+  // A WAL without any readable record is always probed before it is dropped.
   //
   // Defaults to false because the probe relies on CRC32 self-consistency
   // rather than a magic number to distinguish the two formats, which carries

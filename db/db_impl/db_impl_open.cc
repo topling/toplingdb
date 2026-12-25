@@ -1849,6 +1849,7 @@ Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
     const uint64_t cursor_wal_offset_kind = wal_memtable_format ? 2 : 1;
 
     bool prefix_compare = false;
+    Status configured_format_status;
   reopen_wal:
     std::unique_ptr<SequentialFileReader> file_reader;
     {
@@ -1945,11 +1946,13 @@ Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
     TEST_SYNC_POINT_CALLBACK("DBImpl::RecoverLogFiles:BeforeReadWal",
                              /*arg=*/nullptr);
     uint64_t record_checksum;
+    bool has_record = false;
     while (!stop_replay_by_wal_filter &&
            reader.ReadRecord(&record, &scratch,
                              immutable_db_options_.wal_recovery_mode,
                              &record_checksum) &&
            status.ok()) {
+      has_record = true;
       if (record.size() < WriteBatchInternal::kHeader) {
         reporter.Corruption(record.size(),
                             Status::Corruption("log record too small"));
@@ -2100,6 +2103,26 @@ Status DBImpl::RecoverLogFiles(const std::vector<uint64_t>& wal_numbers,
           cfd->CreateNewMemtable(*cfd->GetLatestMutableCFOptions(),
                                  *next_sequence - 1);
         }
+      }
+    }
+
+    // A WAL in the other format has no readable record, and may even pass for a
+    // torn tail. Read it in its own format instead of dropping all of it. Tail
+    // replay already knows the format, and often finds nothing after its cursor.
+    if (!has_record && !crash_safe_wal_tail_replay) {
+      TEST_SYNC_POINT_CALLBACK("DBImpl::RecoverLogFiles:ProbeWalFormat", &wal_number);
+      bool is_log_index = wal_memtable_format;
+      if (log::Reader::IsMemTableAsLogIndexFile(*fs_, fname, &is_log_index)
+              .ok() &&
+          is_log_index != wal_memtable_format) {
+        wal_memtable_format = is_log_index;
+        configured_format_status = status;
+        status = Status::OK();
+        goto reopen_wal;
+      }
+      // Not a classic WAL either, but a log-index WAL with a damaged prefix.
+      if (!wal_memtable_format && status.ok()) {
+        status = configured_format_status;
       }
     }
 

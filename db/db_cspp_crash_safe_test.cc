@@ -3945,6 +3945,49 @@ TEST_F(DBCsppCrashSafeTest, LogIndexWalWithoutSidecarRecoversAsClassic) {
   }
 }
 
+// Without check_wal_format, a WAL in the other format must not be dropped as a
+// corrupted or torn tail, in any recovery mode.
+TEST_F(DBCsppCrashSafeTest, WalFormatMismatchKeepsData) {
+  Close();
+  // The classic reader takes a log-index WAL below 28 KiB for a torn record,
+  // and reports a checksum mismatch for a larger one. 0 leaves the WAL empty.
+  for (size_t value_size : {size_t(0), size_t(100), size_t(100000)}) {
+    SCOPED_TRACE(value_size);
+    const std::string value(value_size, 'v');
+    for (bool log_index : {false, true}) {
+      SCOPED_TRACE(log_index ? "log-index WAL" : "classic WAL");
+      for (auto mode : {WALRecoveryMode::kTolerateCorruptedTailRecords,
+                        WALRecoveryMode::kAbsoluteConsistency,
+                        WALRecoveryMode::kPointInTimeRecovery,
+                        WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+        SCOPED_TRACE(static_cast<int>(mode));
+        for (bool paranoid : {false, true}) {
+          SCOPED_TRACE(paranoid);
+          Options options = BaseCrashSafeOptions(dbname_, false, log_index);
+          options.avoid_flush_during_shutdown = true;
+          Destroy(options);
+          ASSERT_OK(TryReopen(options));
+          if (value_size > 0) ASSERT_OK(Put("k", value));
+          Close();
+          Options other = BaseCrashSafeOptions(dbname_, false, !log_index);
+          other.wal_recovery_mode = mode;
+          other.paranoid_checks = paranoid;
+          const Status s = TryReopen(other);
+          if (value_size > 0 && !log_index) {
+            // Log-index memtables cannot refer to a classic WAL.
+            ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+            ASSERT_OK(TryReopen(options));
+          } else {
+            ASSERT_OK(s);
+          }
+          ASSERT_EQ(Get("k"), value_size > 0 ? value : "NOT_FOUND");
+          Close();
+        }
+      }
+    }
+  }
+}
+
 TEST_F(CrashChild, DISABLED_WriteAndExit) {
   ASSERT_EQ(arg_.size(), 3U);
   Options options = BaseCrashSafeOptions(dbname_, arg_[1] == '1', arg_[2] == '1');
@@ -3955,6 +3998,263 @@ TEST_F(CrashChild, DISABLED_WriteAndExit) {
   ASSERT_OK(child_db->Put(WriteOptions(), "crash", std::string(100, 'c')));
   ASSERT_OK(child_db->Delete(WriteOptions(), "deleted"));
   ::_exit(42);
+}
+
+// A process crash leaves the WAL without a clean end.
+TEST_F(DBCsppCrashSafeTest, WalFormatMismatchAfterCrashKeepsData) {
+  Close();
+  for (bool osl : {false, true}) {
+    SCOPED_TRACE(osl);
+    for (bool log_index : {false, true}) {
+      SCOPED_TRACE(log_index);
+      Options options = BaseCrashSafeOptions(dbname_, false, log_index);
+      if (osl) SetupOsl(&options, true);
+      Destroy(options);
+      ASSERT_EQ(RunCrashChild(dbname_, "WriteAndExit",
+                              std::string(osl ? "1" : "0") + "0" +
+                                  (log_index ? "1" : "0")), 42);
+      Options other = options;
+      other.memtable_as_log_index = !log_index;
+      const Status s = TryReopen(other);
+      if (log_index) {
+        ASSERT_OK(s);
+      } else {
+        ASSERT_TRUE(s.IsNotSupported()) << s.ToString();
+        ASSERT_OK(TryReopen(options));
+      }
+      ASSERT_EQ(Get("crash"), std::string(100, 'c'));
+      ASSERT_EQ(Get("deleted"), "NOT_FOUND");
+      Close();
+    }
+  }
+}
+
+// Every kind of record in a log-index WAL, replayed into classic memtables.
+// SkipList with BlockBasedTable is the setup for going back to RocksDB.
+TEST_F(DBCsppCrashSafeTest, WalFormatMismatchReplaysEveryRecordType) {
+  Close();
+  const std::string large(100000, 'v');
+  for (const char* target : {"CSPP", "OSL", "SkipList"}) {
+    SCOPED_TRACE(target);
+    Options options = BaseCrashSafeOptions(dbname_, false, true);
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    options.avoid_flush_during_shutdown = true;
+    if (Slice(target) == "OSL") SetupOsl(&options, true);
+    Destroy(options);
+    ASSERT_OK(TryReopen(options));
+    CreateAndReopenWithCF({"one"}, options);
+    for (int cf : {0, 1}) {
+      ASSERT_OK(Put(cf, "large", large));
+      ASSERT_OK(Put(cf, "small", "s"));
+      ASSERT_OK(Put(cf, "empty", ""));
+      ASSERT_OK(Put(cf, "deleted", large));
+      ASSERT_OK(Delete(cf, "deleted"));
+      ASSERT_OK(Put(cf, "single", large));
+      ASSERT_OK(SingleDelete(cf, "single"));
+      ASSERT_OK(Put(cf, "range1", large));
+      ASSERT_OK(Put(cf, "range2", large));
+      ASSERT_OK(db_->DeleteRange(WriteOptions(), handles_[cf], "range1", "range2"));
+      ASSERT_OK(Merge(cf, "merged", std::string(100, 'a')));
+      ASSERT_OK(Merge(cf, "merged", std::string(100, 'b')));
+    }
+    Close();
+    Options other = options;
+    other.memtable_as_log_index = false;
+    const std::vector<std::string> cfs = {kDefaultColumnFamilyName, "one"};
+    const bool skiplist = Slice(target) == "SkipList";
+    if (skiplist) {
+      other.memtable_factory = std::make_shared<SkipListFactory>();
+      other.table_factory = Options().table_factory;
+    }
+    // Only a memtable without file mmap can open read-only.
+    for (bool read_only : {true, false}) {
+      if (read_only && !skiplist) continue;
+      SCOPED_TRACE(read_only);
+      if (read_only) {
+        std::vector<ColumnFamilyDescriptor> descriptors;
+        for (const auto& cf : cfs) descriptors.emplace_back(cf, other);
+        ASSERT_OK(DB::OpenForReadOnly(other, dbname_, descriptors, &handles_, &db_));
+      } else {
+        ASSERT_OK(TryReopenWithColumnFamilies(cfs, other));
+      }
+      for (int cf : {0, 1}) {
+        ASSERT_EQ(Get(cf, "large"), large);
+        ASSERT_EQ(Get(cf, "small"), "s");
+        ASSERT_EQ(Get(cf, "empty"), "");
+        ASSERT_EQ(Get(cf, "deleted"), "NOT_FOUND");
+        ASSERT_EQ(Get(cf, "single"), "NOT_FOUND");
+        ASSERT_EQ(Get(cf, "range1"), "NOT_FOUND");
+        ASSERT_EQ(Get(cf, "range2"), large);
+        ASSERT_EQ(Get(cf, "merged"),
+                  std::string(100, 'a') + "," + std::string(100, 'b'));
+      }
+      Close();
+    }
+  }
+}
+
+// A log-index WAL that recovery did not flush stays in front of classic ones.
+TEST_F(DBCsppCrashSafeTest, WalFormatMismatchInOlderWalOnly) {
+  Close();
+  const std::string old_value(100, 'o'), new_value(100, 'n');
+  Options log_index = BaseCrashSafeOptions(dbname_, false, true);
+  log_index.avoid_flush_during_shutdown = true;
+  Destroy(log_index);
+  ASSERT_OK(TryReopen(log_index));
+  const uint64_t old_wal = dbfull()->TEST_LogfileNumber();
+  ASSERT_OK(Put("old", old_value));
+  ASSERT_OK(Put("both", old_value));
+  Close();
+  Options classic = log_index;
+  classic.memtable_as_log_index = false;
+  ASSERT_OK(TryReopen(classic));
+  const uint64_t new_wal = dbfull()->TEST_LogfileNumber();
+  ASSERT_NE(old_wal, new_wal);
+  ASSERT_OK(Put("both", new_value));
+  ASSERT_OK(Put("new", new_value));
+  Close();
+  for (uint64_t wal : {old_wal, new_wal}) {
+    ASSERT_OK(env_->FileExists(LogFileName(dbname_, wal)));
+    bool is_log_index = false;
+    ASSERT_OK(log::Reader::IsMemTableAsLogIndexFile(
+        *env_->GetFileSystem(), LogFileName(dbname_, wal), &is_log_index));
+    ASSERT_EQ(is_log_index, wal == old_wal);
+  }
+  ASSERT_OK(TryReopen(classic));
+  ASSERT_EQ(Get("old"), old_value);
+  ASSERT_EQ(Get("both"), new_value);
+  ASSERT_EQ(Get("new"), new_value);
+}
+
+// A log-index WAL with a damaged prefix is not a classic WAL. Its corruption
+// must be reported as before, and readable records must not be lost.
+TEST_F(DBCsppCrashSafeTest, DamagedLogIndexWalKeepsCorruptionStatus) {
+  Close();
+  const std::string value(100, 'v');
+  for (bool damage_record : {false, true}) {
+    SCOPED_TRACE(damage_record);
+    for (auto mode : {WALRecoveryMode::kTolerateCorruptedTailRecords,
+                      WALRecoveryMode::kAbsoluteConsistency,
+                      WALRecoveryMode::kPointInTimeRecovery,
+                      WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      Options options = BaseCrashSafeOptions(dbname_, false, true);
+      options.avoid_flush_during_shutdown = true;
+      options.wal_recovery_mode = mode;
+      Destroy(options);
+      ASSERT_OK(TryReopen(options));
+      const std::string wal =
+          LogFileName(dbname_, dbfull()->TEST_LogfileNumber());
+      ASSERT_OK(Put("k", value));
+      Close();
+      const size_t damaged = log::kRawLogPrefixSize +
+                             (damage_record ? sizeof(log::RawRecHeader) : 0);
+      ASSERT_OK(test::CorruptFile(env_, wal, 0, static_cast<int>(damaged),
+                                  /*verify_checksum=*/false));
+      const Status s = TryReopen(options);
+      if (damage_record &&
+          (mode == WALRecoveryMode::kTolerateCorruptedTailRecords ||
+           mode == WALRecoveryMode::kAbsoluteConsistency)) {
+        ASSERT_TRUE(s.IsCorruption()) << s.ToString();
+      } else {
+        ASSERT_OK(s);
+        ASSERT_EQ(Get("k"), damage_record ? "NOT_FOUND" : value);
+        Close();
+      }
+    }
+  }
+}
+
+// After a power loss a WAL can be all zeros. That is an empty WAL, not a
+// corrupted one, in either format.
+TEST_F(DBCsppCrashSafeTest, ZeroFilledWalIsEmpty) {
+  Close();
+  for (bool log_index : {false, true}) {
+    SCOPED_TRACE(log_index);
+    for (auto mode : {WALRecoveryMode::kTolerateCorruptedTailRecords,
+                      WALRecoveryMode::kAbsoluteConsistency,
+                      WALRecoveryMode::kPointInTimeRecovery,
+                      WALRecoveryMode::kSkipAnyCorruptedRecords}) {
+      SCOPED_TRACE(static_cast<int>(mode));
+      Options options = BaseCrashSafeOptions(dbname_, false, log_index);
+      options.avoid_flush_during_shutdown = true;
+      options.wal_recovery_mode = mode;
+      Destroy(options);
+      ASSERT_OK(TryReopen(options));
+      const std::string wal =
+          LogFileName(dbname_, dbfull()->TEST_LogfileNumber());
+      ASSERT_OK(Put("k", "v"));
+      Close();
+      ASSERT_OK(WriteStringToFile(env_, std::string(65536, '\0'), wal));
+      ASSERT_OK(TryReopen(options));
+      ASSERT_EQ(Get("k"), "NOT_FOUND");
+      Close();
+    }
+  }
+}
+
+TEST_F(DBCsppCrashSafeTest, WalFormatProbedOnlyWithoutReadableRecord) {
+  Close();
+  for (bool written : {false, true}) {
+    SCOPED_TRACE(written);
+    for (bool reopened : {false, true}) {
+      SCOPED_TRACE(reopened);
+      Options options = BaseCrashSafeOptions(dbname_, false, written);
+      options.avoid_flush_during_shutdown = true;
+      Destroy(options);
+      ASSERT_OK(TryReopen(options));
+      ASSERT_OK(Put("k", "v"));
+      Close();
+      options.memtable_as_log_index = reopened;
+      int probes = 0;
+      SyncPoint::GetInstance()->SetCallBack(
+          "DBImpl::RecoverLogFiles:ProbeWalFormat",
+          [&probes](void*) { probes++; });
+      SyncPoint::GetInstance()->EnableProcessing();
+      const Status s = TryReopen(options);
+      SyncPoint::GetInstance()->DisableProcessing();
+      SyncPoint::GetInstance()->ClearAllCallBacks();
+      ASSERT_EQ(probes, written == reopened ? 0 : 1);
+      if (s.ok()) {
+        ASSERT_EQ(Get("k"), "v");
+        Close();
+      } else {
+        ASSERT_TRUE(!written && reopened && s.IsNotSupported()) << s.ToString();
+      }
+    }
+  }
+}
+
+TEST_F(DBCsppCrashSafeTest, WalFormatMismatchKeepsPreparedTransaction) {
+  Close();
+  const std::string value(100, 'v');
+  Options log_index = BaseCrashSafeOptions(dbname_, false, true);
+  log_index.avoid_flush_during_shutdown = true;
+  Destroy(log_index);
+  TransactionDB* txn_db = nullptr;
+  ASSERT_OK(TransactionDB::Open(log_index, TransactionDBOptions(), dbname_, &txn_db));
+  Transaction* txn = txn_db->BeginTransaction(WriteOptions());
+  ASSERT_OK(txn->SetName("xid1"));
+  ASSERT_OK(txn->Put("prepared", value));
+  ASSERT_OK(txn->Prepare());
+  ASSERT_OK(txn_db->Put(WriteOptions(), "plain", value));
+  delete txn;
+  delete txn_db;
+  Options classic = log_index;
+  classic.memtable_as_log_index = false;
+  ASSERT_OK(TransactionDB::Open(classic, TransactionDBOptions(), dbname_, &txn_db));
+  std::string read;
+  ASSERT_OK(txn_db->Get(ReadOptions(), "plain", &read));
+  ASSERT_EQ(read, value);
+  ASSERT_TRUE(txn_db->Get(ReadOptions(), "prepared", &read).IsNotFound());
+  std::vector<Transaction*> prepared;
+  txn_db->GetAllPreparedTransactions(&prepared);
+  ASSERT_EQ(prepared.size(), 1U);
+  ASSERT_OK(prepared[0]->Commit());
+  delete prepared[0];
+  ASSERT_OK(txn_db->Get(ReadOptions(), "prepared", &read));
+  ASSERT_EQ(read, value);
+  delete txn_db;
 }
 
 // The MANIFEST of the first open with the option off still retires the files.

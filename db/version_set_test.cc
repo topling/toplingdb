@@ -1527,12 +1527,69 @@ TEST_F(VersionSetTest, MemTableRegistryManifestRollover) {
   deletion.DeleteMemTableFile(first);
   deletion.DeleteMemTableFile(second);
   ASSERT_OK(LogAndApplyToDefaultCF(deletion));
+  db_options_.memtable_crash_safe_recover = true;
   CreateNewManifest();
   ReopenDB();
   ASSERT_TRUE(versions_->HasMemTableFileTracking());
+  // With the feature off and no file left, a new MANIFEST drops the marker.
+  db_options_.memtable_crash_safe_recover = false;
+  CreateNewManifest();
+  ReopenDB();
+  ASSERT_FALSE(versions_->HasMemTableFileTracking());
   for (auto* cfd : *versions_->GetColumnFamilySet()) {
     ASSERT_TRUE(cfd->GetMemTableFiles().empty());
   }
+}
+
+// With crash-safe recovery off, one registered file in any CF keeps the marker.
+TEST_F(VersionSetTest, MemTableRegistryOffKeepsMarkerUntilEveryCfIsEmpty) {
+  NewDB();
+  const uint64_t first = versions_->NewFileNumber();
+  const uint64_t second = versions_->NewFileNumber();
+  auto apply = [&](uint32_t cf, uint64_t number, bool add) {
+    VersionEdit edit;
+    edit.SetColumnFamily(cf);
+    if (add) {
+      edit.SetMemTableFileTracking();
+      edit.AddMemTableFile(number);
+    } else {
+      edit.DeleteMemTableFile(number);
+    }
+    mutex_.Lock();
+    Status s = versions_->LogAndApply(
+        versions_->GetColumnFamilySet()->GetColumnFamily(cf),
+        mutable_cf_options_, read_options_, &edit, &mutex_, nullptr);
+    mutex_.Unlock();
+    return s;
+  };
+  auto files = [&](uint32_t cf) {
+    return versions_->GetColumnFamilySet()->GetColumnFamily(cf)
+        ->GetMemTableFiles();
+  };
+  ASSERT_FALSE(db_options_.memtable_crash_safe_recover);
+  ASSERT_OK(apply(0, first, true));
+  ASSERT_OK(apply(1, second, true));
+
+  ASSERT_OK(apply(0, first, false));
+  CreateNewManifest();
+  ReopenDB();
+  ASSERT_TRUE(versions_->HasMemTableFileTracking());
+  ASSERT_TRUE(files(0).empty());
+  ASSERT_EQ(files(1), std::set<uint64_t>({second}));
+
+  ASSERT_OK(apply(1, second, false));
+  CreateNewManifest();
+  ReopenDB();
+  ASSERT_FALSE(versions_->HasMemTableFileTracking());
+  ASSERT_TRUE(files(1).empty());
+
+  // Registering a file again restores the marker.
+  const uint64_t third = versions_->NewFileNumber();
+  ASSERT_OK(apply(1, third, true));
+  CreateNewManifest();
+  ReopenDB();
+  ASSERT_TRUE(versions_->HasMemTableFileTracking());
+  ASSERT_EQ(files(1), std::set<uint64_t>({third}));
 }
 
 TEST_F(VersionSetTest, MemTableRegistryFailedCommitDoesNotEnableTracking) {
@@ -1649,6 +1706,7 @@ TEST_F(VersionSetTest, MemTableRegistryDropAndDiscardedEdit) {
   ASSERT_TRUE(status.IsColumnFamilyDropped());
   ASSERT_EQ(versions_->GetColumnFamilySet()->GetColumnFamily(1), nullptr);
   ASSERT_TRUE(versions_->HasMemTableFileTracking());
+  db_options_.memtable_crash_safe_recover = true;
   CreateNewManifest();
   ReopenDB();
   ASSERT_TRUE(versions_->HasMemTableFileTracking());

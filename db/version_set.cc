@@ -5773,7 +5773,15 @@ Status VersionSet::ProcessManifestWrites(
   std::unordered_map<uint32_t, MutableCFState> curr_state;
   VersionEdit wal_additions;
   if (new_descriptor_log) {
-    if (has_memtable_file_tracking_) wal_additions.SetMemTableFileTracking();
+    // With crash-safe recovery off, the marker only matters while a file is
+    // still registered. Dropping it lets older versions open the DB again.
+    if (has_memtable_file_tracking_) {
+      bool needed = db_options_->memtable_crash_safe_recover;
+      for (const auto* cfd : *column_family_set_) {
+        needed |= !cfd->GetMemTableFiles().empty();
+      }
+      if (needed) wal_additions.SetMemTableFileTracking();
+    }
     pending_manifest_file_number_ = NewFileNumber();
     batch_edits.back()->SetNextFile(next_file_number_.load());
 

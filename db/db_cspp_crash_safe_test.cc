@@ -201,6 +201,37 @@ std::vector<std::string> ListLeftovers(const Options& options,
   return leftovers;
 }
 
+// Whether the current MANIFEST has a record that RocksDB does not know.
+bool ManifestHasMemTableTags(Env* env, const std::string& dir) {
+  std::string current;
+  EXPECT_OK(ReadFileToString(env, CurrentFileName(dir), &current));
+  if (!current.empty() && current.back() == '\n') current.pop_back();
+  const std::string manifest = dir + "/" + current;
+  const auto& fs = env->GetFileSystem();
+  std::unique_ptr<FSSequentialFile> file;
+  EXPECT_OK(fs->NewSequentialFile(manifest, FileOptions(), &file, nullptr));
+  log::Reader reader(
+      nullptr, std::make_unique<SequentialFileReader>(std::move(file), manifest),
+      nullptr, true, 0);
+  bool raw = false;
+  EXPECT_OK(log::Reader::IsMemTableAsLogIndexFile(*fs, manifest, &raw));
+  if (raw) reader.InitSetMemTableAsLogIndex(*fs);
+  Slice record;
+  std::string scratch;
+  int records = 0;
+  bool found = false;
+  while (reader.ReadRecord(&record, &scratch)) {
+    VersionEdit edit;
+    EXPECT_OK(edit.DecodeFrom(record));
+    found |= edit.HasMemTableFileTracking() ||
+             !edit.GetMemTableFileAdditions().empty() ||
+             !edit.GetMemTableFileDeletions().empty();
+    ++records;
+  }
+  EXPECT_GT(records, 0);
+  return found;
+}
+
 bool ReadPublishedSeqFile(const std::string& dbname, PublishedSeqOnDisk* out) {
   const std::string path = CrashSafePubSeqFileName(dbname);
   int fd = ::open(path.c_str(), O_RDONLY);
@@ -3910,6 +3941,95 @@ TEST_F(DBCsppCrashSafeTest, LogIndexWalWithoutSidecarRecoversAsClassic) {
     options.memtable_as_log_index = false;
     ASSERT_OK(TryReopen(options));
     ASSERT_EQ(Get("large"), value);
+    Close();
+  }
+}
+
+TEST_F(CrashChild, DISABLED_WriteAndExit) {
+  ASSERT_EQ(arg_.size(), 3U);
+  Options options = BaseCrashSafeOptions(dbname_, arg_[1] == '1', arg_[2] == '1');
+  if (arg_[0] == '1') SetupOsl(&options, true);
+  DB* child_db = nullptr;
+  ASSERT_OK(DB::Open(options, dbname_, &child_db));
+  ASSERT_OK(child_db->Put(WriteOptions(), "deleted", std::string(100, 'd')));
+  ASSERT_OK(child_db->Put(WriteOptions(), "crash", std::string(100, 'c')));
+  ASSERT_OK(child_db->Delete(WriteOptions(), "deleted"));
+  ::_exit(42);
+}
+
+// The MANIFEST of the first open with the option off still retires the files.
+// The next one has no record that RocksDB rejects.
+TEST_F(DBCsppCrashSafeTest, RecoverOffDropsMemTableTagsOnSecondOpen) {
+  Close();
+  const std::string value(100, 'v');
+  const std::vector<std::string> cfs = {kDefaultColumnFamilyName, "one"};
+  for (bool osl : {false, true}) {
+    SCOPED_TRACE(osl);
+    for (bool log_index : {false, true}) {
+      SCOPED_TRACE(log_index);
+      Options on = BaseCrashSafeOptions(dbname_, true, log_index);
+      if (osl) SetupOsl(&on, true);
+      on.avoid_flush_during_shutdown = true;
+      Destroy(on);
+      ASSERT_OK(TryReopen(on));
+      CreateAndReopenWithCF({"one"}, on);
+      for (int cf : {0, 1}) ASSERT_OK(Put(cf, "on", value));
+      Close();
+      ASSERT_FALSE(ListLeftovers(on, dbname_).empty());
+      ASSERT_TRUE(ManifestHasMemTableTags(env_, dbname_));
+
+      Options off = on;
+      off.memtable_crash_safe_recover = false;
+      ASSERT_OK(TryReopenWithColumnFamilies(cfs, off));
+      for (int cf : {0, 1}) ASSERT_EQ(Get(cf, "on"), value);
+      Close();
+      ASSERT_TRUE(ListLeftovers(off, dbname_).empty());
+      ASSERT_OK(TryReopenWithColumnFamilies(cfs, off));
+      for (int cf : {0, 1}) ASSERT_OK(Put(cf, "off", value));
+      Close();
+      ASSERT_FALSE(ManifestHasMemTableTags(env_, dbname_));
+
+      // Turning it on again replays the whole WAL once, then tracks files.
+      for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        ASSERT_OK(TryReopenWithColumnFamilies(cfs, on));
+        for (int cf : {0, 1}) {
+          ASSERT_EQ(Get(cf, "on"), value);
+          ASSERT_EQ(Get(cf, "off"), value);
+          ASSERT_EQ(Get(cf, "again"), round == 0 ? "NOT_FOUND" : value);
+          ASSERT_OK(Put(cf, "again", value));
+        }
+        Close();
+        ASSERT_FALSE(ListLeftovers(on, dbname_).empty());
+        ASSERT_TRUE(ManifestHasMemTableTags(env_, dbname_));
+      }
+    }
+  }
+}
+
+// Crash with the option on again, after the marker was dropped.
+TEST_F(DBCsppCrashSafeTest, RecoverOnAgainAfterMarkerDroppedSurvivesCrash) {
+  Close();
+  for (bool log_index : {false, true}) {
+    SCOPED_TRACE(log_index);
+    Options on = BaseCrashSafeOptions(dbname_, true, log_index);
+    Destroy(on);
+    ASSERT_OK(TryReopen(on));
+    ASSERT_OK(Put("before", "1"));
+    Close();
+    Options off = on;
+    off.memtable_crash_safe_recover = false;
+    for (int i = 0; i < 2; ++i) {
+      ASSERT_OK(TryReopen(off));
+      Close();
+    }
+    ASSERT_FALSE(ManifestHasMemTableTags(env_, dbname_));
+    ASSERT_EQ(RunCrashChild(dbname_, "WriteAndExit", log_index ? "011" : "010"), 42);
+    ASSERT_FALSE(ListLeftovers(on, dbname_).empty());
+    ASSERT_OK(TryReopen(on));
+    ASSERT_EQ(Get("before"), "1");
+    ASSERT_EQ(Get("crash"), std::string(100, 'c'));
+    ASSERT_EQ(Get("deleted"), "NOT_FOUND");
     Close();
   }
 }

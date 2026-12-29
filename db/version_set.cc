@@ -20,6 +20,10 @@
 #include <unordered_map>
 #include <vector>
 
+#if defined(__AVX512VL__) && defined(__AVX512BW__)
+#include <immintrin.h>
+#endif
+
 #include "db/blob/blob_fetcher.h"
 #include "db/blob/blob_file_cache.h"
 #include "db/blob/blob_file_reader.h"
@@ -101,6 +105,106 @@ static void MaybeInitManifestReader(log::Reader& reader, FileSystem* fs,
   }
 }
 
+// Interpret up to 16 bytes after the LCP as a zero-padded big-endian integer.
+__always_inline Unsigned128 LevelFilesBrief::SamplePrefix(const Slice& user) const {
+  const size_t skip = common_size;
+  assert(skip <= user.size());
+  const size_t len = user.size() - skip;
+  if (LIKELY(len >= 16)) {
+    return EndianSwapValue(DecodeFixed128(user.data() + skip));
+  }
+#if defined(__AVX512VL__) && defined(__AVX512BW__)
+  const __mmask16 mask = _bzhi_u32(-1, len);
+  const auto bytes = _mm_maskz_loadu_epi8(mask, user.data() + skip);
+  const uint64_t lo = _mm_extract_epi64(bytes, 0);
+  const uint64_t hi = _mm_extract_epi64(bytes, 1);
+  return EndianSwapValue((Unsigned128{hi} << 64) | lo);
+#elif defined(TOPLINGDB_SAMPLE_PREFIX_MEMCPY)  // Reference for both optimized paths.
+  Unsigned128 sample{};
+  memcpy(&sample, user.data() + skip, len);
+  if constexpr (!port::kLittleEndian) {
+    sample = DecodeFixed128(reinterpret_cast<const char*>(&sample));
+  }
+  return EndianSwapValue(sample);
+#else
+  // For a short suffix, read the last word inside the key and discard leading bytes.
+  if (UNLIKELY(len == 0)) {
+    return 0;
+  }
+  if (UNLIKELY(user.size() < 8)) {
+    uint64_t word = 0;
+    size_t i = skip;
+    do {
+      word = (word << 8) | static_cast<unsigned char>(user[i]);
+    } while (++i < user.size());
+    return Unsigned128{word << (8 * (8 - len))} << 64;
+  }
+  const auto tail = NativeOfBigEndian64(GetUnalignedU64(user.data() + user.size() - 8));
+  if (LIKELY(len <= 8)) {
+    return Unsigned128{tail << (8 * (8 - len))} << 64;
+  }
+  const auto head = NativeOfBigEndian64(GetUnalignedU64(user.data() + skip));
+  return (Unsigned128{head} << 64) | (tail << (8 * (16 - len)));
+#endif
+}
+
+static inline Unsigned128 PrefixDifference(Unsigned128 x, Unsigned128 y) {
+#ifdef HAVE_UINT128_EXTENSION
+  return x - y;
+#else
+  return Unsigned128(x.lo - y.lo, x.hi - y.hi - (x.lo < y.lo));
+#endif
+}
+
+void LevelFilesBrief::InitPrefixDelta(Slice first, Slice last) {
+  const size_t skip = first.difference_offset(last);
+  common_size = static_cast<uint32_t>(skip);
+  common_word = 0;
+  memcpy(&common_word, first.data(), std::min(skip, sizeof(common_word)));
+  common_mask = skip < 8 ? NativeOfBigEndian64(~(UINT64_MAX >> (8 * skip))) : UINT64_MAX;
+  const auto a = SamplePrefix(first);
+  const auto b = SamplePrefix(last);
+  minimum = std::min(a, b);
+  const auto span = PrefixDifference(std::max(a, b), minimum);
+  const uint64_t upper = Upper64of128(span);
+  shift = upper ? 1 + FloorLog2(upper) : 0;
+
+  // Reserve the top max_hi codes for lookups that overflow. One more bit
+  // always suffices because it halves both max_code and max_hi.
+  const uint64_t max_code = Lower64of128(span >> shift);
+  const uint64_t max_hi = Upper64of128(~minimum >> shift);
+  shift += max_hi > ~max_code;
+}
+
+__always_inline int LevelFilesBrief::CompareCommon(const Slice& user) const {
+  if (LIKELY(common_size <= 8 && user.size() >= 8)) {
+    const auto a = GetUnalignedU64(user.data());
+    const auto b = common_word;
+    if (LIKELY(((a ^ b) & common_mask) == 0)) {
+      return 0;
+    }
+    return NativeOfBigEndian64(a) < NativeOfBigEndian64(b) ? -1 : 1;
+  }
+  // The first upper bound already contains the common prefix.
+  const size_t n = std::min<size_t>(common_size, user.size());
+  const char* common = files->largest_key.data();
+  size_t i = 0;
+  for (; n - i >= 8; i += 8) {
+    const auto a = GetUnalignedU64(user.data() + i);
+    const auto b = GetUnalignedU64(common + i);
+    if (UNLIKELY(a != b)) {
+      return NativeOfBigEndian64(a) < NativeOfBigEndian64(b) ? -1 : 1;
+    }
+  }
+  for (; i < n; ++i) {
+    const int diff = static_cast<unsigned char>(user[i]) - static_cast<unsigned char>(common[i]);
+    if (UNLIKELY(diff != 0)) {
+      return diff;
+    }
+  }
+  return user.size() < common_size ? -1 : 0;
+}
+
 namespace {
 
 #if defined(_MSC_VER) /* Visual Studio */
@@ -113,31 +217,32 @@ namespace {
 #define __builtin_prefetch(ptr)
 #endif
 
-inline uint64_t HostPrefixCache(const ParsedInternalKey& ikey) {
-  if (LIKELY(ikey.user_key.size_ >= 8)) {
-    uint64_t data = GetUnalignedU64(ikey.user_key.data_);
-    return NativeOfBigEndian64(data);
-  } else {
-   #if defined(__AVX512VL__) && defined(__AVX512BW__)
-    //#pragma message "__AVX512VL__ && __AVX512BW__, use _mm_maskz_loadu_epi8"
-    // load 128 bits, keep low 64 bits, discard high 64 bits
-    auto mask = _bzhi_u32(-1, uint32_t(ikey.user_key.size_));
-    auto m128 = _mm_maskz_loadu_epi8(mask, ikey.user_key.data_);
-    uint64_t data = (uint64_t)_mm_extract_epi64(m128, 0);
-   #else
-    uint64_t data = 0;
-    memcpy(&data, ikey.user_key.data_, ikey.user_key.size_);
-   #endif
-    return NativeOfBigEndian64(data);
-  }
-}
-
 template<class Cmp>
 __attribute__((always_inline))
 size_t FindFileInRangeTmpl(Cmp cmp, const LevelFilesBrief& brief,
                            const ParsedInternalKey& key, size_t lo, size_t hi) {
+  assert(lo <= hi && hi <= brief.num_files);
   const uint64_t* pxcache = brief.prefix_cache;
-  const uint64_t  key_prefix = HostPrefixCache(key);
+  constexpr bool reverse = std::is_same_v<Cmp, RevBytewiseCompareInternalKey>;
+  const int order = brief.CompareCommon(key.user_key);
+  if (UNLIKELY(order != 0)) {
+    if constexpr (!reverse) {
+      return order < 0 ? lo : hi;
+    } else {
+      return order > 0 ? lo : hi;
+    }
+  }
+  const auto x = brief.SamplePrefix(key.user_key);
+  if (UNLIKELY(x < brief.minimum)) {
+    if constexpr (!reverse) {
+      return lo;
+    } else {
+      return hi;
+    }
+  }
+  const auto delta = PrefixDifference(x, brief.minimum) >> brief.shift;
+  // A nonzero high word maps above every cached prefix: -hi >= -max_hi.
+  const uint64_t key_prefix = Lower64of128(delta) | -Upper64of128(delta);
   const FdWithKeyRange* a = brief.files;
   size_t mid;
   while (lo < hi) {
@@ -768,21 +873,36 @@ int FindFile(const InternalKeyComparator& icmp,
 
 void DoGenerateLevelFilesBrief(LevelFilesBrief* file_level,
                                const std::vector<FileMetaData*>& files,
-                               Arena* arena) {
+                               Arena* arena, bool use_prefix_cache) {
   assert(file_level);
   assert(arena);
 
   size_t num = files.size();
+  if (num == 0) {
+    *file_level = {};
+    return;
+  }
   file_level->num_files = num;
   char* mem = arena->AllocateAligned(num * sizeof(FdWithKeyRange));
-  auto pxcache = (uint64_t*)arena->AllocateAligned(num * sizeof(uint64_t));
   file_level->files = new (mem) FdWithKeyRange[num];
+  uint64_t* pxcache = nullptr;
+  if (use_prefix_cache) {
+    pxcache = (uint64_t*)arena->AllocateAligned(num * sizeof(uint64_t));
+    file_level->InitPrefixDelta(files.front()->largest.user_key(),
+                                files.back()->largest.user_key());
+  }
   file_level->prefix_cache = pxcache;
 
   for (size_t i = 0; i < num; i++) {
     Slice smallest_key = files[i]->smallest.Encode();
     Slice largest_key = files[i]->largest.Encode();
-    pxcache[i] = HostPrefixCache(largest_key);
+    if (use_prefix_cache) {
+      const Slice user = files[i]->largest.user_key();
+      const auto x = file_level->SamplePrefix(user);
+      const auto delta = PrefixDifference(x, file_level->minimum) >> file_level->shift;
+      assert(Upper64of128(delta) == 0);
+      pxcache[i] = Lower64of128(delta);
+    }
 
     // Copy key slice to sequential memory
     size_t smallest_size = smallest_key.size();
@@ -3338,9 +3458,10 @@ bool Version::IsFilterSkipped(int level, bool is_file_last_in_level) {
 
 void VersionStorageInfo::GenerateLevelFilesBrief() {
   level_files_brief_.resize(num_non_empty_levels_);
+  const bool bytewise = internal_comparator_->IsBytewise();
   for (int level = 0; level < num_non_empty_levels_; level++) {
-    DoGenerateLevelFilesBrief(&level_files_brief_[level], files_[level],
-                              &arena_);
+    const bool use_prefix_cache = level > 0 && bytewise;
+    DoGenerateLevelFilesBrief(&level_files_brief_[level], files_[level], &arena_, use_prefix_cache);
   }
 }
 

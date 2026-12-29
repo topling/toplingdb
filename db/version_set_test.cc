@@ -69,14 +69,16 @@ class GenerateLevelFilesBriefTest : public testing::Test {
 };
 
 TEST_F(GenerateLevelFilesBriefTest, Empty) {
-  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_);
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, false);
   ASSERT_EQ(0u, file_level_.num_files);
   ASSERT_EQ(0, Compare());
 }
 
 TEST_F(GenerateLevelFilesBriefTest, Single) {
   Add("p", "q");
-  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_);
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, true);
+  ASSERT_NE(nullptr, file_level_.prefix_cache);
+  ASSERT_EQ(0u, file_level_.prefix_cache[0]);
   ASSERT_EQ(1u, file_level_.num_files);
   ASSERT_EQ(0, Compare());
 }
@@ -86,9 +88,37 @@ TEST_F(GenerateLevelFilesBriefTest, Multiple) {
   Add("200", "250");
   Add("300", "350");
   Add("400", "450");
-  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_);
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, false);
   ASSERT_EQ(4u, file_level_.num_files);
   ASSERT_EQ(0, Compare());
+}
+
+TEST_F(GenerateLevelFilesBriefTest, CommonPrefixStorage) {
+  const std::string p(31, 'p');
+  Add("a", (p + "1a").c_str());
+  Add((p + "1b").c_str(), (p + "1c").c_str());
+  Add((p + "2a").c_str(), (p + "2b").c_str());
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, true);
+  ASSERT_EQ(p.size(), file_level_.common_size);
+  const auto original = file_level_;
+
+  auto first_two = files_;
+  first_two.pop_back();
+  DoGenerateLevelFilesBrief(&file_level_, first_two, &arena_, true);
+  ASSERT_EQ(p.size() + 1, file_level_.common_size);
+
+  const InternalKeyComparator cmp(BytewiseComparator());
+  const InternalKey key(p + "3", 100, kTypeValue);
+  ASSERT_EQ(3, FindFile(cmp, original, key.Encode()));
+  ASSERT_EQ(2, FindFile(cmp, file_level_, key.Encode()));
+
+  // Searching the brief must use the upper bound already copied into the arena.
+  files_[0]->largest = InternalKey(p + "0a", 100, kTypeValue);
+  const InternalKey middle(p + "1b", 100, kTypeValue);
+  ASSERT_EQ(1, FindFile(cmp, file_level_, middle.Encode()));
+
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, false);
+  ASSERT_EQ(nullptr, file_level_.prefix_cache);
 }
 
 class CountingLogger : public Logger {
@@ -216,6 +246,174 @@ class VersionStorageInfoTest : public VersionStorageInfoTestBase {
   ~VersionStorageInfoTest() override = default;
 };
 
+class FindFilePrefixTest : public VersionStorageInfoTestBase,
+                           public testing::WithParamInterface<bool> {
+ public:
+  FindFilePrefixTest()
+      : VersionStorageInfoTestBase(GetParam() ? ReverseBytewiseComparator()
+                                             : BytewiseComparator()) {}
+
+  static std::string Sample(uint64_t hi, uint64_t lo) {
+    const uint64_t words[] = {NativeOfBigEndian64(hi), NativeOfBigEndian64(lo)};
+    return std::string(reinterpret_cast<const char*>(words), sizeof(words));
+  }
+
+  // Supply bounds and expected cache entries in ascending byte order.
+  void Check(const std::vector<std::string>& bounds,
+             const std::vector<uint64_t>& expected,
+             const std::vector<std::string>& probes) {
+    ASSERT_EQ(bounds.size(), expected.size());
+    const uint32_t n = static_cast<uint32_t>(bounds.size());
+    std::vector<InternalKey> keys;
+    std::vector<InternalKey> queries;
+    // The first file can start outside the common prefix of the largest keys.
+    const InternalKey first(GetParam() ? std::string(17, '\xff') : "", 10, kTypeValue);
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& user = bounds[GetParam() ? n - 1 - i : i];
+      const SequenceNumber seq = 2 * (n - i);
+      keys.emplace_back(user, seq, kTypeValue);
+      Add(1, i + 1, i == 0 ? first : keys[i], keys[i], 100);
+      queries.push_back(keys[i]);
+      queries.emplace_back(user, seq + 1, kTypeValue);
+      queries.emplace_back(user, seq, kTypeDeletion);
+    }
+    UpdateVersionStorageInfo();
+
+    const auto& brief = vstorage_.LevelFilesBrief(1);
+    ASSERT_NE(nullptr, brief.prefix_cache);
+    for (uint32_t i = 0; i < n; ++i) {
+      ASSERT_EQ(expected[GetParam() ? n - 1 - i : i], brief.prefix_cache[i]) << i;
+    }
+    const ParsedInternalKey empty(Slice(""), 10, kTypeValue);
+    ASSERT_EQ(GetParam() ? static_cast<int>(n) : 0, FindFile(icmp_, brief, empty));
+    for (const auto& probe : probes) {
+      queries.emplace_back(probe, 10, kTypeValue);
+    }
+    auto less = [&](const InternalKey& a, const InternalKey& b) {
+      return icmp_.Compare(a, b) < 0;
+    };
+    ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end(), less));
+    for (const auto& q : queries) {
+      for (uint32_t lo = 0; lo <= n; ++lo) {
+        for (uint32_t hi = lo; hi <= n; ++hi) {
+          const auto it = std::lower_bound(keys.begin() + lo, keys.begin() + hi, q, less);
+          const int pos = static_cast<int>(it - keys.begin());
+          ASSERT_EQ(pos, vstorage_.FindFileInRange(1, q.Encode(), lo, hi))
+              << q.DebugString(true) << " in [" << lo << ", " << hi << ")";
+        }
+      }
+    }
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(Bytewise, FindFilePrefixTest, testing::Bool());
+
+TEST_P(FindFilePrefixTest, SingleFile) {
+  Check({"abcdefghijk"}, {0}, {"a", "abcdefghij", "abcdefghijk", "abcdefghijkz", "z"});
+}
+
+TEST_P(FindFilePrefixTest, CommonPrefixOfLargestKeys) {
+  // The full 128-bit span requires a 64-bit shift. Resolve ties by full key.
+  const std::string p = "tenant/price/";
+  const uint64_t a = uint64_t('a') << 56;
+  const uint64_t abc = 0x6162636465666768;
+  Check({p, p + '\0', p + "a", p + "a", p + "abcdefgh0", p + "abcdefgh1",
+         p + Sample(UINT64_MAX, UINT64_MAX)},
+        {0, 0, a, a, abc, abc, UINT64_MAX},
+        {"tenant", "tenant/other", "tenant/sales", p + "b", p + "abcdefgh"});
+}
+
+TEST_P(FindFilePrefixTest, NoCommonPrefixAcrossCarry) {
+  // Crossing 2^127 leaves no common byte, yet the entire span fits in 9 bits.
+  const uint64_t mid = uint64_t{1} << 63;
+  const auto low = Sample(mid - 1, UINT64_MAX - 255);
+  const auto high = Sample(mid, 0);
+  Check({low, Sample(mid - 1, UINT64_MAX - 127), high},
+        {0, 128, 256},
+        {Sample(mid - 1, UINT64_MAX - 256), Sample(mid, 1), Sample(0, 0),
+         Sample(UINT64_MAX, UINT64_MAX), low + "x", high.substr(0, 8),
+         high + "x"});
+}
+
+TEST_P(FindFilePrefixTest, ExactOverflowReservation) {
+  // max_hi = 2^63, max_code = 2^63 - 1. Keep all bits, including the low bit.
+  const uint64_t mid = uint64_t{1} << 63;
+  Check({Sample(mid - 1, UINT64_MAX), Sample(mid, 0), Sample(mid, mid - 2)},
+        {0, 1, mid - 1}, {Sample(mid + 1, 0), Sample(UINT64_MAX, UINT64_MAX)});
+}
+
+TEST_P(FindFilePrefixTest, ExtraShiftForOverflow) {
+  // Without the extra shift, the largest query folds to mid, below the pivot.
+  const uint64_t mid = uint64_t{1} << 63;
+  Check({Sample(mid - 1, UINT64_MAX), Sample(mid, mid), Sample(mid, mid + 1)},
+        {0, mid / 2, mid / 2 + 1},
+        {Sample(mid + 1, UINT64_MAX), Sample(UINT64_MAX, UINT64_MAX)});
+}
+
+TEST_P(FindFilePrefixTest, ExtraShiftTo64) {
+  const uint64_t mid = uint64_t{1} << 63;
+  Check({Sample(0, 0), Sample(0, mid), Sample(mid - 1, UINT64_MAX)},
+        {0, 0, mid - 1}, {Sample(mid, 0), Sample(UINT64_MAX, UINT64_MAX)});
+}
+
+TEST_P(FindFilePrefixTest, BorrowBeforeShift) {
+  // Subtracting the odd lower bound gives 0, 7 and 2^64 + 4. Shift by one.
+  const uint64_t mid = uint64_t{1} << 63;
+  const auto low = Sample(mid - 1, UINT64_MAX - 6);
+  Check({low, Sample(mid, 0), Sample(mid, UINT64_MAX - 2)},
+        {0, 3, mid + 2},
+        {Sample(mid - 1, 0), Sample(mid, 1), Sample(mid, UINT64_MAX),
+         // After shifting, these give UINT64_MAX and 2^64, respectively.
+         Sample(mid + 1, UINT64_MAX - 7), Sample(mid + 1, UINT64_MAX - 6)});
+}
+
+TEST_P(FindFilePrefixTest, OneExtraBit) {
+  // Shifting by 63 keeps the first bit beyond the old eight-byte window.
+  const uint64_t mid = uint64_t{1} << 63;
+  const uint64_t lo = mid / 2;
+  Check({Sample(lo, 0), Sample(lo, mid), Sample(mid, 0)},
+        {0, 1, mid},
+        {Sample(lo, mid - 1), Sample(lo, mid + 1), Sample(mid, 1)});
+}
+
+TEST_P(FindFilePrefixTest, TwoFileEndpoints) {
+  const auto low = Sample(1, 99);
+  const auto high = Sample(2, 99);
+  Check({low, high}, {0, uint64_t{1} << 63},
+        {Sample(1, 98), Sample(1, 100), Sample(2, 98), Sample(2, 100),
+         low + "x", high + "x"});
+}
+
+TEST_P(FindFilePrefixTest, ShortSuffixes) {
+  // Exercise every partial-word length, including a 7-byte LCP.
+  const std::string p = "shared/";
+  const auto last = Sample(UINT64_MAX, UINT64_MAX);
+  std::vector<std::string> bounds = {p};
+  std::vector<uint64_t> expected = {0};
+  for (size_t n = 1; n <= 16; ++n) {
+    bounds.emplace_back(p + last.substr(0, n));
+    expected.push_back(UINT64_MAX << (8 * (8 - std::min<size_t>(n, 8))));
+  }
+  Check(bounds, expected, {"shared", "shared.", "shared0", p + last + "x"});
+}
+
+TEST_P(FindFilePrefixTest, LongBinaryCommonPrefix) {
+  // The embedded zero and the first difference beyond byte 31 must survive.
+  const std::string p = std::string(31, 'p') + '\0' + "tenant/";
+  Check({p + "a", p + "b", p + "c"},
+        {0, uint64_t{1} << 62, uint64_t{1} << 63},
+        {p.substr(0, 31), p.substr(0, 32) + "a", p.substr(0, 32) + "z",
+         p, p + "ab", p + "d"});
+  ASSERT_EQ(p.size(), vstorage_.LevelFilesBrief(1).common_size);
+}
+
+TEST_P(FindFilePrefixTest, ZeroSpan) {
+  const std::string p = "tenant/";
+  const std::string zeros(16, '\0');
+  Check({p, p, p + '\0', p + zeros}, {0, 0, 0, 0},
+        {"tenan", p + zeros.substr(0, 8), p + zeros + '\0', p + "x"});
+}
+
 TEST_F(VersionStorageInfoTest, OverlapInEmptyLevel) {
   // L1 is empty but lies below num_non_empty_levels_.
   Add(2, 1, "a", "z", 100);
@@ -228,6 +426,26 @@ TEST_F(VersionStorageInfoTest, OverlapInEmptyLevel) {
   ASSERT_FALSE(vstorage_.OverlapInLevel(1, nullptr, nullptr));
   ASSERT_TRUE(vstorage_.OverlapInLevel(2, &begin, &end));
   ASSERT_FALSE(vstorage_.OverlapInLevel(3, &begin, &end));
+}
+
+TEST_F(VersionStorageInfoTest, FilePrefixDeltaEligibility) {
+  // The ends of L0 share a long prefix that the middle file does not.
+  Add(0, 1, "abcdefgh1", "abcdefgh2", 100);
+  Add(0, 2, "x", "y", 100);
+  Add(0, 3, "abcdefgh3", "abcdefgh4", 100);
+  // The same suffix span of 2^121 should give the same 58-bit shift.
+  Add(1, 4, "1234567a", "1234567b", 100);
+  Add(1, 5, "1234567c", "1234567d", 100);
+  Add(2, 6, "12345678a", "12345678b", 100);
+  Add(2, 7, "12345678c", "12345678d", 100);
+  UpdateVersionStorageInfo();
+
+  ASSERT_EQ(nullptr, vstorage_.LevelFilesBrief(0).prefix_cache);
+  for (int level : {1, 2}) {
+    const auto& brief = vstorage_.LevelFilesBrief(level);
+    ASSERT_EQ(0u, brief.prefix_cache[0]);
+    ASSERT_EQ(uint64_t{1} << 63, brief.prefix_cache[1]);
+  }
 }
 
 TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
@@ -1023,6 +1241,9 @@ TEST_F(VersionStorageInfoTimestampTest, GetOverlappingInputs) {
       /*file_size=*/100);
 
   UpdateVersionStorageInfo();
+  const auto& brief = vstorage_.LevelFilesBrief(1);
+  ASSERT_EQ(nullptr, brief.prefix_cache);
+  ASSERT_EQ(1, FindFile(icmp_, brief, brief.files[1].largest_key));
 
   ASSERT_EQ(
       "1,2",
@@ -1037,47 +1258,12 @@ TEST_F(VersionStorageInfoTimestampTest, GetOverlappingInputs) {
                 {PackUserKeyAndTimestamp("c", /*ts=*/2), /*s=*/0, kTypeValue}));
 }
 
-class FindLevelFileTest : public testing::Test {
+class FindLevelFileTest : public GenerateLevelFilesBriefTest {
  public:
-  LevelFilesBrief file_level_;
-  bool disjoint_sorted_files_;
-  Arena arena_;
+  bool disjoint_sorted_files_ = true;
 
-  FindLevelFileTest() : disjoint_sorted_files_(true) {}
-
-  ~FindLevelFileTest() override = default;
-
-  void LevelFileInit(size_t num = 0) {
-    char* mem = arena_.AllocateAligned(num * sizeof(FdWithKeyRange));
-    file_level_.files = new (mem) FdWithKeyRange[num];
-    file_level_.num_files = 0;
-    file_level_.prefix_cache =
-        (uint64_t*)arena_.AllocateAligned(num * sizeof(uint64_t));
-  }
-
-  void Add(const char* smallest, const char* largest,
-           SequenceNumber smallest_seq = 100,
-           SequenceNumber largest_seq = 100) {
-    InternalKey smallest_key = InternalKey(smallest, smallest_seq, kTypeValue);
-    InternalKey largest_key = InternalKey(largest, largest_seq, kTypeValue);
-
-    Slice smallest_slice = smallest_key.Encode();
-    Slice largest_slice = largest_key.Encode();
-
-    char* mem =
-        arena_.AllocateAligned(smallest_slice.size() + largest_slice.size());
-    memcpy(mem, smallest_slice.data(), smallest_slice.size());
-    memcpy(mem + smallest_slice.size(), largest_slice.data(),
-           largest_slice.size());
-
-    // add to file_level_
-    size_t num = file_level_.num_files;
-    auto& file = file_level_.files[num];
-    file.fd = FileDescriptor(num + 1, 0, 0);
-    file.smallest_key = Slice(mem, smallest_slice.size());
-    file.largest_key = Slice(mem + smallest_slice.size(), largest_slice.size());
-    file_level_.prefix_cache[num] = HostPrefixCache(largest_slice);
-    file_level_.num_files++;
+  void LevelFileInit() {
+    DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, disjoint_sorted_files_);
   }
 
   int Find(const char* key) {
@@ -1097,9 +1283,9 @@ class FindLevelFileTest : public testing::Test {
 };
 
 TEST_F(FindLevelFileTest, LevelSingle) {
-  LevelFileInit(1);
-
   Add("p", "q");
+  LevelFileInit();
+
   ASSERT_EQ(0, Find("a"));
   ASSERT_EQ(0, Find("p"));
   ASSERT_EQ(0, Find("p1"));
@@ -1129,12 +1315,12 @@ TEST_F(FindLevelFileTest, LevelSingle) {
 }
 
 TEST_F(FindLevelFileTest, LevelMultiple) {
-  LevelFileInit(4);
-
   Add("150", "200");
   Add("200", "250");
   Add("300", "350");
   Add("400", "450");
+  LevelFileInit();
+
   ASSERT_EQ(0, Find("100"));
   ASSERT_EQ(0, Find("150"));
   ASSERT_EQ(0, Find("151"));
@@ -1169,12 +1355,12 @@ TEST_F(FindLevelFileTest, LevelMultiple) {
 }
 
 TEST_F(FindLevelFileTest, LevelMultipleNullBoundaries) {
-  LevelFileInit(4);
-
   Add("150", "200");
   Add("200", "250");
   Add("300", "350");
   Add("400", "450");
+  LevelFileInit();
+
   ASSERT_TRUE(!Overlaps(nullptr, "149"));
   ASSERT_TRUE(!Overlaps("451", nullptr));
   ASSERT_TRUE(Overlaps(nullptr, nullptr));
@@ -1191,9 +1377,9 @@ TEST_F(FindLevelFileTest, LevelMultipleNullBoundaries) {
 }
 
 TEST_F(FindLevelFileTest, LevelOverlapSequenceChecks) {
-  LevelFileInit(1);
-
   Add("200", "200", 5000, 3000);
+  LevelFileInit();
+
   ASSERT_TRUE(!Overlaps("199", "199"));
   ASSERT_TRUE(!Overlaps("201", "300"));
   ASSERT_TRUE(Overlaps("200", "200"));
@@ -1202,11 +1388,11 @@ TEST_F(FindLevelFileTest, LevelOverlapSequenceChecks) {
 }
 
 TEST_F(FindLevelFileTest, LevelOverlappingFiles) {
-  LevelFileInit(2);
-
   Add("150", "600");
   Add("400", "500");
   disjoint_sorted_files_ = false;
+  LevelFileInit();
+
   ASSERT_TRUE(!Overlaps("100", "149"));
   ASSERT_TRUE(!Overlaps("601", "700"));
   ASSERT_TRUE(Overlaps("100", "150"));

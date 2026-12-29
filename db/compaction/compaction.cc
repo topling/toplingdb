@@ -372,9 +372,10 @@ Compaction::Compaction(
   // setup input_levels_
   {
     input_levels_.resize(num_input_levels());
+    const bool bytewise = vstorage->InternalComparator()->IsBytewise();
     for (size_t which = 0; which < num_input_levels(); which++) {
       DoGenerateLevelFilesBrief(&input_levels_[which], inputs_[which].files,
-                                &arena_);
+                                &arena_, inputs_[which].level > 0 && bytewise);
     }
   }
 

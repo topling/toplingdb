@@ -26,10 +26,7 @@
 #include "table/table_reader.h"
 #include "table/unique_id_impl.h"
 #include "util/autovector.h"
-
-#if defined(__AVX512VL__) && defined(__AVX512BW__)
-  #include <immintrin.h> // for _mm_maskz_loadu_epi8 in HostPrefixCache
-#endif
+#include "util/math128.h"
 
 namespace ROCKSDB_NAMESPACE {
 
@@ -393,31 +390,23 @@ struct LevelFilesBrief {
   size_t num_files;
   FdWithKeyRange* files;
   uint64_t* prefix_cache = nullptr;
+
+  // The first and last upper bounds delimit the level in either bytewise order.
+  uint32_t common_size = 0;
+  uint32_t shift = 0;
+  uint64_t common_word = 0;
+  uint64_t common_mask = 0;
+  Unsigned128 minimum{};
+
   LevelFilesBrief() {
     num_files = 0;
     files = nullptr;
   }
+
+  void InitPrefixDelta(Slice first, Slice last);
+  inline Unsigned128 SamplePrefix(const Slice& user) const;
+  inline int CompareCommon(const Slice& user) const;
 };
-inline uint64_t HostPrefixCache(const Slice& ikey) {
-  ROCKSDB_ASSERT_GE(ikey.size_, 8);
-  ROCKSDB_ASSUME(ikey.size_ >= 8);
-  uint64_t data;
-  if (LIKELY(ikey.size_ >= 16)) {
-    memcpy(&data, ikey.data_, 8);
-  } else {
-   #if defined(__AVX512VL__) && defined(__AVX512BW__)
-    //#pragma message "__AVX512VL__ && __AVX512BW__, use _mm_maskz_loadu_epi8"
-    // load 128 bits, keep low 64 bits, discard high 64 bits
-    auto mask = _bzhi_u32(-1, uint32_t(ikey.size_ - 8));
-    auto m128 = _mm_maskz_loadu_epi8(mask, ikey.data_);
-    data = (uint64_t)_mm_extract_epi64(m128, 0);
-   #else
-    data = 0;
-    memcpy(&data, ikey.data_, ikey.size_ - 8);
-   #endif
-  }
-  return NativeOfBigEndian64(data);
-}
 
 // The state of a DB at any given time is referred to as a Version.
 // Any modification to the Version is considered a Version Edit. A Version is

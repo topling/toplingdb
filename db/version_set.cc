@@ -245,14 +245,19 @@ size_t FindFileInRangeTmpl(Cmp cmp, const LevelFilesBrief& brief,
   const uint64_t key_prefix = Lower64of128(delta) | -Upper64of128(delta);
   const FdWithKeyRange* a = brief.files;
   size_t mid;
-  while (lo < hi) {
-    mid = (lo + hi) / 2;
-    if (cmp(pxcache[mid], key_prefix))
-      lo = mid + 1;
-    else if (cmp(key_prefix, pxcache[mid]))
-      hi = mid;
-    else
+  // Keep the same trip count on either side of the pivot. For even n
+  // the left half retains the pivot as a known upper bound. This lets
+  // the compiler select lo without a data-dependent branch.
+  for (size_t n = hi - lo; n != 0; n >>= 1) {
+    mid = lo + (n - 1) / 2;
+    const uint64_t prefix = pxcache[mid];
+    if (UNLIKELY(prefix == key_prefix)) {
+      hi = lo + n;
       goto exact_search;
+    }
+    if (cmp(prefix, key_prefix)) {
+      lo = mid + 1;
+    }
   }
   return lo;
 

@@ -91,6 +91,27 @@ TEST_F(GenerateLevelFilesBriefTest, Multiple) {
   ASSERT_EQ(0, Compare());
 }
 
+TEST_F(GenerateLevelFilesBriefTest, CommonPrefixStorage) {
+  const std::string p(31, 'p');
+  Add("a", (p + "1a").c_str());
+  Add((p + "1b").c_str(), (p + "1c").c_str());
+  Add((p + "2a").c_str(), (p + "2b").c_str());
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_, true);
+  const auto& common = file_level_.common_prefix;
+  ASSERT_TRUE(common.is_local());
+  ASSERT_EQ(p, common.to<Slice>().ToString());
+
+  auto first_two = files_;
+  first_two.pop_back();
+  DoGenerateLevelFilesBrief(&file_level_, first_two, &arena_, true);
+  ASSERT_FALSE(common.is_local());
+  ASSERT_EQ(p + "1", common.to<Slice>().ToString());
+
+  DoGenerateLevelFilesBrief(&file_level_, files_, &arena_);
+  ASSERT_TRUE(common.empty());
+  ASSERT_EQ(nullptr, file_level_.prefix_encoding);
+}
+
 class CountingLogger : public Logger {
  public:
   CountingLogger() : log_count(0) {}
@@ -215,6 +236,171 @@ class VersionStorageInfoTest : public VersionStorageInfoTestBase {
 
   ~VersionStorageInfoTest() override = default;
 };
+
+class FindFilePrefixTest : public VersionStorageInfoTestBase,
+                           public testing::WithParamInterface<bool> {
+ public:
+  FindFilePrefixTest()
+      : VersionStorageInfoTestBase(GetParam() ? ReverseBytewiseComparator()
+                                             : BytewiseComparator()) {}
+
+  static std::string Sample(uint64_t hi, uint64_t lo) {
+    const uint64_t words[] = {NativeOfBigEndian64(hi), NativeOfBigEndian64(lo)};
+    return std::string(reinterpret_cast<const char*>(words), sizeof(words));
+  }
+
+  // Supply bounds and expected cache entries in ascending byte order.
+  void Check(const std::vector<std::string>& bounds,
+             const std::vector<uint64_t>& expected,
+             const std::vector<std::string>& probes) {
+    ASSERT_EQ(bounds.size(), expected.size());
+    const uint32_t n = static_cast<uint32_t>(bounds.size());
+    std::vector<InternalKey> keys;
+    std::vector<InternalKey> queries;
+    // The first file can start outside the common prefix of the largest keys.
+    const InternalKey first(GetParam() ? std::string(17, '\xff') : "", 10, kTypeValue);
+    for (uint32_t i = 0; i < n; ++i) {
+      const auto& user = bounds[GetParam() ? n - 1 - i : i];
+      const SequenceNumber seq = 2 * (n - i);
+      keys.emplace_back(user, seq, kTypeValue);
+      Add(1, i + 1, i == 0 ? first : keys[i], keys[i], 100);
+      queries.push_back(keys[i]);
+      queries.emplace_back(user, seq + 1, kTypeValue);
+      queries.emplace_back(user, seq, kTypeDeletion);
+    }
+    UpdateVersionStorageInfo();
+
+    const auto& brief = vstorage_.LevelFilesBrief(1);
+    for (uint32_t i = 0; i < n; ++i) {
+      ASSERT_EQ(expected[GetParam() ? n - 1 - i : i], brief.prefix_cache[i]) << i;
+    }
+    const ParsedInternalKey empty(Slice(nullptr, 0), 10, kTypeValue);
+    ASSERT_EQ(GetParam() ? static_cast<int>(n) : 0, FindFile(icmp_, brief, empty));
+    for (const auto& probe : probes) {
+      queries.emplace_back(probe, 10, kTypeValue);
+    }
+    auto less = [&](const InternalKey& a, const InternalKey& b) {
+      return icmp_.Compare(a, b) < 0;
+    };
+    ASSERT_TRUE(std::is_sorted(keys.begin(), keys.end(), less));
+    for (const auto& q : queries) {
+      for (uint32_t lo = 0; lo <= n; ++lo) {
+        for (uint32_t hi = lo; hi <= n; ++hi) {
+          const auto it = std::lower_bound(keys.begin() + lo, keys.begin() + hi, q, less);
+          const int pos = static_cast<int>(it - keys.begin());
+          ASSERT_EQ(pos, vstorage_.FindFileInRange(1, q.Encode(), lo, hi))
+              << q.DebugString(true) << " in [" << lo << ", " << hi << ")";
+        }
+      }
+    }
+  }
+};
+
+INSTANTIATE_TEST_CASE_P(Bytewise, FindFilePrefixTest, testing::Bool());
+
+TEST_P(FindFilePrefixTest, CommonPrefixOfLargestKeys) {
+  // The full 128-bit span requires a 64-bit shift. Resolve ties by full key.
+  const std::string p = "tenant/price/";
+  const uint64_t a = uint64_t('a') << 56;
+  const uint64_t abc = 0x6162636465666768;
+  Check({p, p + '\0', p + "a", p + "a", p + "abcdefgh0", p + "abcdefgh1",
+         p + Sample(UINT64_MAX, UINT64_MAX)},
+        {0, 0, a, a, abc, abc, UINT64_MAX},
+        {"tenant", "tenant/other", "tenant/sales", p + "b", p + "abcdefgh"});
+}
+
+TEST_P(FindFilePrefixTest, NoCommonPrefixAcrossCarry) {
+  // Crossing 2^127 leaves no common byte, yet the entire span fits in 9 bits.
+  const uint64_t mid = uint64_t{1} << 63;
+  const auto low = Sample(mid - 1, UINT64_MAX - 255);
+  const auto high = Sample(mid, 0);
+  Check({low, Sample(mid - 1, UINT64_MAX - 127), high},
+        {0, 128, 256},
+        {Sample(mid - 1, UINT64_MAX - 256), Sample(mid, 1), Sample(0, 0),
+         Sample(UINT64_MAX, UINT64_MAX), low + "x", high.substr(0, 8),
+         high + "x"});
+}
+
+TEST_P(FindFilePrefixTest, BorrowBeforeShift) {
+  // Subtracting the odd lower bound gives 0, 7 and 2^64 + 4. Shift by one.
+  const uint64_t mid = uint64_t{1} << 63;
+  const auto low = Sample(mid - 1, UINT64_MAX - 6);
+  Check({low, Sample(mid, 0), Sample(mid, UINT64_MAX - 2)},
+        {0, 3, mid + 2},
+        {Sample(mid - 1, 0), Sample(mid, 1), Sample(mid, UINT64_MAX)});
+}
+
+TEST_P(FindFilePrefixTest, OneExtraBit) {
+  // Shifting by 63 keeps the first bit beyond the old eight-byte window.
+  const uint64_t mid = uint64_t{1} << 63;
+  const uint64_t lo = mid / 2;
+  Check({Sample(lo, 0), Sample(lo, mid), Sample(mid, 0)},
+        {0, 1, mid},
+        {Sample(lo, mid - 1), Sample(lo, mid + 1), Sample(mid, 1)});
+}
+
+TEST_P(FindFilePrefixTest, TwoFileEndpoints) {
+  const auto low = Sample(1, 99);
+  const auto high = Sample(2, 99);
+  Check({low, high}, {0, uint64_t{1} << 63},
+        {Sample(1, 98), Sample(1, 100), Sample(2, 98), Sample(2, 100),
+         low + "x", high + "x"});
+}
+
+TEST_P(FindFilePrefixTest, ShortSuffixes) {
+  // Exercise every partial-word length, including a 7-byte LCP.
+  const std::string p = "shared/";
+  const auto last = Sample(UINT64_MAX, UINT64_MAX);
+  std::vector<std::string> bounds = {p};
+  std::vector<uint64_t> expected = {0};
+  for (size_t n = 1; n <= 16; ++n) {
+    bounds.emplace_back(p + last.substr(0, n));
+    expected.push_back(UINT64_MAX << (8 * (8 - std::min<size_t>(n, 8))));
+  }
+  Check(bounds, expected, {"shared", "shared.", "shared0", p + last + "x"});
+}
+
+TEST_P(FindFilePrefixTest, LongBinaryCommonPrefix) {
+  // The embedded zero and the first difference beyond byte 31 must survive.
+  const std::string p = std::string(31, 'p') + '\0' + "tenant/";
+  Check({p + "a", p + "b", p + "c"},
+        {0, uint64_t{1} << 62, uint64_t{1} << 63},
+        {p.substr(0, 31), p.substr(0, 32) + "a", p.substr(0, 32) + "z",
+         p, p + "ab", p + "d"});
+  const auto& common = vstorage_.LevelFilesBrief(1).common_prefix;
+  ASSERT_FALSE(common.is_local());
+  ASSERT_EQ(p, common.to<Slice>().ToString());
+}
+
+TEST_P(FindFilePrefixTest, ZeroSpan) {
+  const std::string p = "tenant/";
+  const std::string zeros(16, '\0');
+  Check({p, p, p + '\0', p + zeros}, {0, 0, 0, 0},
+        {"tenan", p + zeros.substr(0, 8), p + zeros + '\0', p + "x"});
+}
+
+TEST_F(VersionStorageInfoTest, FilePrefixDeltaEligibility) {
+  // The ends of L0 share a long prefix that the middle file does not.
+  Add(0, 1, "abcdefgh1", "abcdefgh2", 100);
+  Add(0, 2, "x", "y", 100);
+  Add(0, 3, "abcdefgh3", "abcdefgh4", 100);
+  // The same suffix span of 2^121 should give the same 58-bit shift.
+  Add(1, 4, "1234567a", "1234567b", 100);
+  Add(1, 5, "1234567c", "1234567d", 100);
+  Add(2, 6, "12345678a", "12345678b", 100);
+  Add(2, 7, "12345678c", "12345678d", 100);
+  UpdateVersionStorageInfo();
+
+  const auto& l0 = vstorage_.LevelFilesBrief(0);
+  for (size_t i = 0; i < l0.num_files; ++i) {
+    ASSERT_EQ(HostPrefixCache(l0.files[i].largest_key), l0.prefix_cache[i]);
+  }
+  for (int level : {1, 2}) {
+    const auto& brief = vstorage_.LevelFilesBrief(level);
+    ASSERT_EQ(0u, brief.prefix_cache[0]);
+    ASSERT_EQ(uint64_t{1} << 63, brief.prefix_cache[1]);
+  }
+}
 
 TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
   ioptions_.level_compaction_dynamic_level_bytes = false;

@@ -394,6 +394,10 @@ struct LevelFilesBrief {
   FdWithKeyRange* files;
   std::shared_ptr<class SSTUnionDFA> udfa = nullptr;
   uint64_t* prefix_cache = nullptr;
+  // The brief owns the prefix so long strings are freed on destruction.
+  terark::minimal_sso<32, false> common_prefix;
+  // The numeric encoding parameters live in the file array's arena.
+  const struct FilePrefixEncoding* prefix_encoding = nullptr;
   LevelFilesBrief() {
     num_files = 0;
     files = nullptr;

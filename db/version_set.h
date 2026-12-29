@@ -119,9 +119,10 @@ extern bool SomeFileOverlapsRange(const InternalKeyComparator& icmp,
 // Generate LevelFilesBrief from vector<FdWithKeyRange*>
 // Would copy smallest_key and largest_key data to sequential memory
 // arena: Arena used to allocate the memory
+// Only encode prefix deltas for sorted files with a bytewise comparator.
 extern void DoGenerateLevelFilesBrief(LevelFilesBrief* file_level,
                                       const std::vector<FileMetaData*>& files,
-                                      Arena* arena);
+                                      Arena* arena, bool use_prefix_delta = false);
 enum EpochNumberRequirement {
   kMightMissing,
   kMustPresent,

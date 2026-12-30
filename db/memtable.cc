@@ -751,15 +751,6 @@ VerifyKeyValueWithWAL(bool memtable_as_log_index, Slice key, Slice value) {
  #endif
 }
 
-static Slice GetRealValueSlice(Slice value, bool memtable_as_log_index) {
-  if (memtable_as_log_index && value.size_) {
-    auto kv_pmt = (const KeyValuePassMemTable*)value.data_;
-    ROCKSDB_ASSERT_EQ(sizeof(KeyValuePassMemTable), value.size_);
-    return kv_pmt->value;
-  }
-  return value;
-}
-
 ROCKSDB_FLATTEN
 Status MemTable::Add(SequenceNumber s, ValueType type,
                      const Slice& key, /* user key */
@@ -770,13 +761,16 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
 #ifndef NDEBUG
   VerifyKeyValueWithWAL(IsLogIndex(), key, value);
 #endif
-  Slice real_value = GetRealValueSlice(value, moptions_.memtable_as_log_index);
-  if (reject_memtable_as_log_index_ && value.size_) {
+  Slice real_value = value;
+  if (moptions_.memtable_as_log_index && value.size_) {
     auto kv_pmt = (const KeyValuePassMemTable*)value.data_;
     ROCKSDB_ASSERT_EQ(sizeof(KeyValuePassMemTable), value.size_);
     ROCKSDB_ASSERT_EQ(kv_pmt->key_len, key.size_);
     ROCKSDB_ASSERT_NE(kv_pmt->wal_file, nullptr);
-    value = kv_pmt->value; // not supportted, use orig value
+    real_value = kv_pmt->value;
+    if (reject_memtable_as_log_index_) {
+      value = real_value;
+    }
   }
   std::unique_ptr<MemTableRep>& table =
       type == kTypeRangeDeletion ? range_del_table_ : table_;

@@ -281,9 +281,23 @@ size_t FindFileInRangeTmpl(Cmp cmp, const LevelFilesBrief& brief,
   }
   return lo;
 
+exact_search:
+  // pxcache[mid] matches. Find the two ends of its equal range.
+  for (size_t n = mid - lo; n != 0; n >>= 1) {
+    const size_t i = lo + (n - 1) / 2;
+    if (pxcache[i] != key_prefix) {
+      lo = i + 1;
+    }
+  }
+  for (size_t n = hi - mid - 1; n != 0; n >>= 1) {
+    const size_t i = hi - 1 - (n - 1) / 2;
+    if (pxcache[i] != key_prefix) {
+      hi = i;
+    }
+  }
+
   do {
     mid = (lo + hi) / 2;
-  exact_search:
     __builtin_prefetch(a[mid].largest_key.data_);
     if (cmp(a[mid].largest_key, key))
       lo = mid + 1;

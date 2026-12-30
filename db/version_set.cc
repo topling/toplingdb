@@ -2661,7 +2661,7 @@ void Version::GetInst(const ReadOptions& read_options, const ParsedInternalKey& 
   bool* const is_blob_to_use = is_blob ? is_blob : &is_blob_index;
   BlobFetcher blob_fetcher(this, read_options);
 
-  assert(pinned_iters_mgr);
+  assert(!merge_operator_ || pinned_iters_mgr);
   GetContext get_context(
       user_comparator(), merge_operator_, info_log_, db_statistics_,
       status->ok() ? GetContext::kNotFound : GetContext::kMerge, user_key,

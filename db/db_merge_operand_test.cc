@@ -389,6 +389,29 @@ TEST_F(DBMergeOperandTest, BlobDBGetMergeOperandsBasic) {
   ASSERT_EQ(values[3], "ed");
 }
 
+TEST_F(DBMergeOperandTest, PinPlainValueWithoutMergeOperator) {
+  Options options = CurrentOptions();
+  options.merge_operator.reset();
+  DestroyAndReopen(options);
+  const std::string value(40 * 1024, 'v');
+  ASSERT_OK(Put("key", value));
+
+  // Exercise both the memtable and SST paths without an iterator manager.
+  // The value is large enough to transfer the SuperVersion to the caller.
+  GetMergeOperandsOptions opts;
+  opts.expected_max_number_of_operands = 1;
+  for (int i = 0; i < 2; ++i) {
+    PinnableSlice operand;
+    int count = 0;
+    ASSERT_OK(db_->GetMergeOperands(ReadOptions(), db_->DefaultColumnFamily(),
+                                    "key", &operand, &opts, &count));
+    ASSERT_EQ(count, 1);
+    ASSERT_TRUE(operand.IsPinned());
+    ASSERT_OK(Flush());
+    ASSERT_EQ(value, operand);
+  }
+}
+
 TEST_F(DBMergeOperandTest, GetMergeOperandsLargeResultOptimization) {
   // These constants are chosen to trigger the large result optimization
   // (pinning a bundle of `DBImpl` resources).

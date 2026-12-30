@@ -143,6 +143,32 @@ void DumpRocksDBBuildVersion(Logger* log);
 static ROCKSDB_STATIC_TLS thread_local terark::FiberPool gt_fiber_pool(
     boost::fibers::context::active_pp());
 #endif
+// A point lookup needs to pin iterators only when it reaches an SST
+// in a column family with a merge operator. Use MergeContext's spare
+// flag, outside the union, to track the manager's lifetime.
+struct ToplingGetCtx : public MergeContext {
+  union {
+    PinnedIteratorsManager pinned_iters_mgr;
+  };
+
+  ToplingGetCtx() {}
+  ~ToplingGetCtx() {
+    if (HasPinnedItersMgr()) {
+      pinned_iters_mgr.~PinnedIteratorsManager();
+    }
+  }
+
+  bool HasPinnedItersMgr() const { return ext_bool_; }
+
+  PinnedIteratorsManager* InitPinnedItersMgr() {
+    assert(!HasPinnedItersMgr());
+    auto* mgr = new (&pinned_iters_mgr) PinnedIteratorsManager;
+    ext_bool_ = true;
+    return mgr;
+  }
+};
+static_assert(sizeof(ToplingGetCtx) == sizeof(MergeContext) + sizeof(PinnedIteratorsManager));
+
 struct ToplingMGetCtx : protected MergeContext {
   MergeContext& merge_context() { return *this; }
   SequenceNumber max_covering_tombstone_seq = 0;
@@ -2445,7 +2471,7 @@ Status DBImpl::GetInst(const ReadOptions& read_options, const Slice& key,
   TEST_SYNC_POINT("DBImpl::GetImpl:4");
 
   // Prepare to store a list of merge operations if merge occurs.
-  MergeContext merge_context;
+  ToplingGetCtx merge_context;
   SequenceNumber max_covering_tombstone_seq = 0;
 
   Status s;
@@ -2521,13 +2547,15 @@ Status DBImpl::GetInst(const ReadOptions& read_options, const Slice& key,
   }
   TEST_SYNC_POINT("DBImpl::GetImpl:PostMemTableGet:0");
   TEST_SYNC_POINT("DBImpl::GetImpl:PostMemTableGet:1");
-  PinnedIteratorsManager pinned_iters_mgr;
   if (!done) {
     PERF_TIMER_GUARD(get_from_output_files_time);
+    auto* pinned_iters_mgr = cfd->ioptions()->merge_operator
+                                 ? merge_context.InitPinnedItersMgr()
+                                 : nullptr;
     sv->current->template Get<PerfStepTimer, typename StopWatch::WatchNano>(
         read_options, lkey, get_impl_options.value, get_impl_options.columns,
         timestamp, &s, &merge_context, &max_covering_tombstone_seq,
-        &pinned_iters_mgr,
+        pinned_iters_mgr,
         get_impl_options.get_value ? get_impl_options.value_found : nullptr,
         nullptr, nullptr,
         get_impl_options.get_value ? get_impl_options.callback : nullptr,
@@ -2580,8 +2608,10 @@ Status DBImpl::GetInst(const ReadOptions& read_options, const Slice& key,
             SharedCleanablePtr shared_cleanable;
             GetMergeOperandsState* state = nullptr;
             state = new GetMergeOperandsState();
+            if (merge_context.HasPinnedItersMgr()) {
+              state->pinned_iters_mgr = std::move(merge_context.pinned_iters_mgr);
+            }
             state->merge_context = std::move(merge_context);
-            state->pinned_iters_mgr = std::move(pinned_iters_mgr);
 
             sv->Ref();
 

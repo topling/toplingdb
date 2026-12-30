@@ -897,7 +897,7 @@ class Version {
   //    If the key has any merge operands then store them in
   //    merge_context.operands_list and don't merge the operands
   // REQUIRES: lock is not held
-  // REQUIRES: pinned_iters_mgr != nullptr
+  // REQUIRES: pinned_iters_mgr != nullptr when merge_operator_ is set.
   template<class PerfStepTimer = ROCKSDB_NAMESPACE::PerfStepTimer,
            class StopWatchNano = ROCKSDB_NAMESPACE::StopWatchNano>
   void Get(const ReadOptions& ro, const ParsedInternalKey& key, PinnableSlice* value,

@@ -767,7 +767,9 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                      const ProtectionInfoKVOS64* kv_prot_info,
                      bool allow_concurrent,
                      MemTablePostProcessInfo* post_process_info, void** hint) {
+#ifndef NDEBUG
   VerifyKeyValueWithWAL(IsLogIndex(), key, value);
+#endif
   Slice real_value = GetRealValueSlice(value, moptions_.memtable_as_log_index);
   if (reject_memtable_as_log_index_ && value.size_) {
     auto kv_pmt = (const KeyValuePassMemTable*)value.data_;

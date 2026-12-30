@@ -2817,7 +2817,7 @@ for (int curr_level = 0; curr_level < storage_info_.num_non_empty_levels_; curr_
         get_perf_context()->per_level_perf_context_enabled;
     StopWatchNano timer(clock_, timer_enabled /* auto_start */);
     Status s2 = table_cache_->Get(
-        read_options, *internal_comparator(), *f->file_metadata, ikey,
+        read_options, *internal_comparator(), *f, ikey,
         &get_context, mutable_cf_options_.block_protection_bytes_per_key,
         mutable_cf_options_.prefix_extractor,
       #if defined(TOPLINGDB_WITH_FABRICATED_COMPLEXITY)

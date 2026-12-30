@@ -17,6 +17,7 @@
 #include "cache/typed_cache.h"
 #include "db/dbformat.h"
 #include "db/range_del_aggregator.h"
+#include "db/version_edit.h"
 #include "options/cf_options.h"
 #include "port/port.h"
 #include "rocksdb/cache.h"
@@ -116,18 +117,18 @@ class TableCache {
   Status Get(
       const ReadOptions& options,
       const InternalKeyComparator& internal_comparator,
-      const FileMetaData& file_meta, const ParsedInternalKey& k, GetContext* get_context,
+      const FdWithKeyRange& file, const ParsedInternalKey& k, GetContext* get_context,
       uint8_t block_protection_bytes_per_key,
       const std::shared_ptr<const SliceTransform>& prefix_extractor = nullptr,
       HistogramImpl* file_read_hist = nullptr, bool skip_filters = false,
       int level = -1, size_t max_file_size_for_l0_meta_pin = 0) {
     if (LIKELY(!ioptions_.row_cache)) {
       // important: inline expantion at calling place(Version::Get)
-      return GetNoneRowCache(options, internal_comparator, file_meta, k, get_context,
+      return GetNoneRowCache(options, internal_comparator, file, k, get_context,
           block_protection_bytes_per_key, prefix_extractor, file_read_hist,
           skip_filters, level, max_file_size_for_l0_meta_pin);
     }
-    return GetWithRowCache(options, internal_comparator, file_meta, k, get_context,
+    return GetWithRowCache(options, internal_comparator, *file.file_metadata, k, get_context,
          block_protection_bytes_per_key, prefix_extractor, file_read_hist,
         skip_filters, level, max_file_size_for_l0_meta_pin);
   }
@@ -144,7 +145,7 @@ private:
   Status GetNoneRowCache(
       const ReadOptions& options,
       const InternalKeyComparator& internal_comparator,
-      const FileMetaData& file_meta, const ParsedInternalKey&, GetContext*,
+      const FdWithKeyRange& file, const ParsedInternalKey&, GetContext*,
       uint8_t block_protection_bytes_per_key,
       const std::shared_ptr<const SliceTransform>& prefix_extractor,
       HistogramImpl* file_read_hist, bool skip_filters,
@@ -329,16 +330,18 @@ __always_inline
 Status TableCache::GetNoneRowCache(
     const ReadOptions& options,
     const InternalKeyComparator& internal_comparator,
-    const FileMetaData& file_meta, const ParsedInternalKey& pik,
+    const FdWithKeyRange& file, const ParsedInternalKey& pik,
     GetContext* get_context,
     uint8_t block_protection_bytes_per_key,
     const std::shared_ptr<const SliceTransform>& prefix_extractor,
     HistogramImpl* file_read_hist, bool skip_filters, int level,
     size_t max_file_size_for_l0_meta_pin)
 {
-  TableReader* t = file_meta.fd.table_reader;
+  // The version already keeps the pinned reader in its contiguous file array.
+  TableReader* t = file.fd.table_reader;
   TypedHandle* handle = nullptr;
   if (UNLIKELY(t == nullptr)) {
+    const auto& file_meta = *file.file_metadata;
     Status s = FindTable(options, file_options_, internal_comparator, file_meta,
                   &handle, block_protection_bytes_per_key, prefix_extractor,
                   options.read_tier == kBlockCacheTier /* no_io */,

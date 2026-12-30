@@ -133,6 +133,9 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
         column_family_id));
   }
   needs_user_key_cmp_in_get_ = table_->NeedsUserKeyCompareInGet();
+  if (!needs_user_key_cmp_in_get_) {
+    insert_with_hint_prefix_extractor_ = nullptr; // disable per-prefix hint for Topling
+  }
   table_->InitSetMemTableAsLogIndex(moptions_.memtable_as_log_index);
   support_convert_to_sst_ = table_->SupportConvertToSST();
   reject_memtable_as_log_index_ = moptions_.memtable_as_log_index
@@ -788,8 +791,8 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
 
   size_t encoded_len = MemTableRep::EncodeKeyValueSize(key, real_value);
   if (!allow_concurrent) {
+    const bool defer_flush_check = hint != nullptr;
     if (insert_with_hint_prefix_extractor_ != nullptr &&
-        needs_user_key_cmp_in_get_ && // disable per-prefix hint for Topling
         insert_with_hint_prefix_extractor_->InDomain(key)) {
       Slice prefix = insert_with_hint_prefix_extractor_->Transform(key);
       hint = &insert_hints_[prefix];  // overwrite hint?
@@ -870,7 +873,7 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     // TODO(yuzhangyu): support updating newest UDT for when `allow_concurrent`
     // is true.
     MaybeUpdateNewestUDT(key); // user key
-    if (!hint || needs_user_key_cmp_in_get_) {
+    if (!defer_flush_check) {
       UpdateFlushState();
     }
   } else {

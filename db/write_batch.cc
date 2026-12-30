@@ -2215,6 +2215,13 @@ class MemTableInserter : public WriteBatch::Handler {
     return *reinterpret_cast<HintMap*>(&hint_);
   }
 
+  void** GetBatchHint(MemTable* mem) {
+    if (hint_per_batch_ && mem->UseBatchHint(concurrent_memtable_writes_)) {
+      return &GetHintMap()[mem];
+    }
+    return nullptr;
+  }
+
   MemPostInfoMap& GetPostMap() {
     assert(concurrent_memtable_writes_ || mem_post_info_map_.empty());
     return *reinterpret_cast<MemPostInfoMap*>(&mem_post_info_map_);
@@ -2463,18 +2470,18 @@ class MemTableInserter : public WriteBatch::Handler {
     // inplace_update_support is inconsistent with snapshots, and therefore with
     // any kind of transactions including the ones that use seq_per_batch
     assert(!seq_per_batch_ || !moptions->inplace_update_support);
-    if (hint_per_batch_ && moptions->inplace_update_support) {
+    void** hint = GetBatchHint(mem);
+    if (hint && moptions->inplace_update_support) {
       // Update() and UpdateCallback() insert without hint, unpin the token
       // pinned by hint first
-      void*& hint = GetHintMap()[mem];
-      mem->FinishHint(hint);
-      hint = nullptr;
+      mem->FinishHint(*hint);
+      *hint = nullptr;
     }
     if (LIKELY(!moptions->inplace_update_support)) {
       Status add_status =
           mem->Add(sequence_, value_type, key, value, kv_prot_info,
                    concurrent_memtable_writes_, get_post_process_info(mem),
-                   hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+                   hint);
       if (UNLIKELY(!add_status.ok())) {
         ret_status = add_status;
       }
@@ -2644,7 +2651,7 @@ class MemTableInserter : public WriteBatch::Handler {
     ret_status =
         mem->Add(sequence_, delete_type, key, value, kv_prot_info,
                  concurrent_memtable_writes_, get_post_process_info(mem),
-                 hint_per_batch_ ? &GetHintMap()[mem] : nullptr);
+                 GetBatchHint(mem));
     if (UNLIKELY(ret_status.IsTryAgain())) {
       assert(seq_per_batch_);
       const bool kBatchBoundary = true;
@@ -2939,7 +2946,7 @@ class MemTableInserter : public WriteBatch::Handler {
       }
     }
 
-    void** hint = hint_per_batch_ ? &GetHintMap()[mem] : nullptr;
+    void** hint = GetBatchHint(mem);
     if (perform_merge) {
       if (hint != nullptr) {
         // Get() may use the token pinned by hint, unpin it first

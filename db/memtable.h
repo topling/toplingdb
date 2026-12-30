@@ -550,6 +550,9 @@ class MemTable : public CacheAlignedNewDelete {
     return table_->IsSnapshotSupported() && !moptions_.inplace_update_support;
   }
 
+  // Topling reps pin the writer token with a batch hint. Other reps use
+  // batch hints only for concurrent insertion, and prefix hints otherwise.
+  bool UseBatchHint(bool concurrent) const { return concurrent || !needs_user_key_cmp_in_get_; }
   void FinishHint(void* hint) const { table_->FinishHint(hint); }
   bool SupportConvertToSST() const {
     // cspp & osl support range del with crash-safe

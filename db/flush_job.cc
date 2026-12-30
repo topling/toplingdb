@@ -586,20 +586,13 @@ Status FlushJob::MemPurge() {
         auto tombstone = range_del_it->Tombstone();
         new_first_seqno =
             tombstone.seq_ < new_first_seqno ? tombstone.seq_ : new_first_seqno;
-        s = new_mem->Add(
+        s = new_mem->AddRangeDel(
             tombstone.seq_,        // Sequence number
-            kTypeRangeDeletion,    // KV type
             tombstone.start_key_,  // Key is start key.
             tombstone.end_key_,    // Value is end key.
-            nullptr,               // KV protection info set as nullptr since it
+            nullptr);              // KV protection info set as nullptr since it
                                    // should only be useful for the first add to
                                    // the original memtable.
-            false,                 // : allow concurrent_memtable_writes_
-                                   // Not seen as necessary for now.
-            nullptr,               // get_post_process_info(m) must be nullptr
-                      // when concurrent_memtable_writes is switched off.
-            nullptr);  // hint, only used when concurrent_memtable_writes_
-                       // is switched on.
 
         if (!s.ok()) {
           break;

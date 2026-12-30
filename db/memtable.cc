@@ -153,7 +153,7 @@ MemTable::MemTable(const InternalKeyComparator& cmp,
                          moptions_.memtable_huge_page_size, ioptions.logger));
   }
   // Initialize cached_range_tombstone_ here since it could
-  // be read before it is constructed in MemTable::Add(), which could also lead
+  // be read before it is constructed in AddRangeDel(), which could also lead
   // to a data race on the global mutex table backing atomic shared_ptr.
   auto new_cache = std::make_shared<FragmentedRangeTombstoneListCache>();
   size_t size = cached_range_tombstone_.Size();
@@ -775,6 +775,7 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
                      const ProtectionInfoKVOS64* kv_prot_info,
                      bool allow_concurrent,
                      MemTablePostProcessInfo* post_process_info, void** hint) {
+  assert(type != kTypeRangeDeletion);
 #ifndef NDEBUG
   VerifyKeyValueWithWAL(IsLogIndex(), key, value);
 #endif
@@ -789,8 +790,7 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
       value = real_value;
     }
   }
-  std::unique_ptr<MemTableRep>& table =
-      type == kTypeRangeDeletion ? range_del_table_ : table_;
+  MemTableRep* table = table_.get();
   const uint64_t tag = PackSequenceAndType(s, type);
   if (kv_prot_info != nullptr) {
     Slice key_slice((char*)memcpy(alloca(key.size_ + 8), key.data_, key.size_),
@@ -809,17 +809,9 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     if (insert_with_hint_prefix_extractor_ != nullptr &&
         insert_with_hint_prefix_extractor_->InDomain(key)) {
       Slice prefix = insert_with_hint_prefix_extractor_->Transform(key);
-      hint = &insert_hints_[prefix];  // overwrite hint?
-      bool res = table->InsertKeyValueWithHint(tag, key, value, hint);
-      if (UNLIKELY(!res)) {
-        return Status::TryAgain("key+seq exists");
-      }
-    } else if (hint && !needs_user_key_cmp_in_get_ && table == table_) {
-      // Borrow NeedsUserKeyCompareInGet: false on Topling (hint pins the
-      // writer token; pair with FinishHint), true on upstream RocksDB
-      // (ignore caller hint except the prefix-extractor path above).
-      // FinishHint() hands the hint back to table_ only, so range_del_table_
-      // must not receive it
+      hint = &insert_hints_[prefix];
+    }
+    if (hint) {
       bool res = table->InsertKeyValueWithHint(tag, key, value, hint);
       if (UNLIKELY(!res)) {
         return Status::TryAgain("key+seq exists");
@@ -845,9 +837,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
         type == kTypeDeletionWithTimestamp) {
       num_deletes_.store(num_deletes_.load(std::memory_order_relaxed) + 1,
                          std::memory_order_relaxed);
-    } else if (type == kTypeRangeDeletion) {
-      uint64_t val = num_range_deletes_.load(std::memory_order_relaxed) + 1;
-      num_range_deletes_.store(val, std::memory_order_relaxed);
     }
     else if (type == kTypeMerge) {
       num_merges_.store(num_merges_.load(std::memory_order_relaxed) + 1,
@@ -892,9 +881,8 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     }
     UpdateOldestKeyTime(GetTimeForFirstKey());
   } else {
-    // As above, the hint belongs to table_ only
     bool res =
-        (hint == nullptr || table != table_)
+        hint == nullptr
             ? table->InsertKeyValueConcurrently(tag, key, value)
             : table->InsertKeyValueWithHintConcurrently(tag, key, value, hint);
     if (UNLIKELY(!res)) {
@@ -930,35 +918,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
       }
     }
   }
-  if (UNLIKELY(type == kTypeRangeDeletion)) {
-    auto new_cache = std::make_shared<FragmentedRangeTombstoneListCache>();
-    size_t size = cached_range_tombstone_.Size();
-    if (allow_concurrent) {
-      post_process_info->num_range_deletes++;
-      range_del_mutex_.lock();
-    }
-    for (size_t i = 0; i < size; ++i) {
-      std::shared_ptr<FragmentedRangeTombstoneListCache>* local_cache_ref_ptr =
-          cached_range_tombstone_.AccessAtCore(i);
-      auto new_local_cache_ref = std::make_shared<
-          const std::shared_ptr<FragmentedRangeTombstoneListCache>>(new_cache);
-      // It is okay for some reader to load old cache during invalidation as
-      // the new sequence number is not published yet.
-      // Each core will have a shared_ptr to a shared_ptr to the cached
-      // fragmented range tombstones, so that ref count is maintianed locally
-      // per-core using the per-core shared_ptr.
-      std::atomic_store_explicit(
-          local_cache_ref_ptr,
-          std::shared_ptr<FragmentedRangeTombstoneListCache>(
-              new_local_cache_ref, new_cache.get()),
-          std::memory_order_relaxed);
-    }
-
-    if (allow_concurrent) {
-      range_del_mutex_.unlock();
-    }
-    is_range_del_table_empty_.store(false, std::memory_order_relaxed);
-  }
   return Status::OK();
 }
 
@@ -993,6 +952,107 @@ void MemTable::BatchPostProcess(const MemTablePostProcessInfo& update_counters) 
   }
   UpdateOldestKeyTime(update_counters.oldest_key_time);
   UpdateFlushState();
+}
+
+Status MemTable::AddRangeDel(SequenceNumber s, const Slice& begin_key,
+                             Slice end_key,
+                             const ProtectionInfoKVOS64* kv_prot_info,
+                             MemTablePostProcessInfo* post_process_info,
+                             bool defer_flush_check) {
+#ifndef NDEBUG
+  VerifyKeyValueWithWAL(IsLogIndex(), begin_key, end_key);
+#endif
+  Slice real_end_key = end_key;
+  if (moptions_.memtable_as_log_index) {
+    // Even an empty range endpoint is wrapped by WriteBatchInternal::Iterate.
+    ROCKSDB_ASSERT_EQ(sizeof(KeyValuePassMemTable), end_key.size_);
+    real_end_key = reinterpret_cast<const KeyValuePassMemTable*>(end_key.data_)->value;
+    if (reject_memtable_as_log_index_) {
+      end_key = real_end_key;
+    }
+  }
+  const uint64_t tag = PackSequenceAndType(s, kTypeRangeDeletion);
+  if (kv_prot_info != nullptr) {
+    Slice key_slice((char*)memcpy(alloca(begin_key.size_ + 8), begin_key.data_,
+                                  begin_key.size_),
+                    begin_key.size_ + 8);
+    PutUnaligned((uint64_t*)(key_slice.data_ + begin_key.size_), tag);
+    TEST_SYNC_POINT_CALLBACK("MemTable::Add:Encoded", &key_slice);
+    Status status = VerifyEncodedEntry(key_slice, real_end_key, *kv_prot_info);
+    if (!status.ok()) {
+      return status;
+    }
+  }
+
+  const bool allow_concurrent = post_process_info != nullptr;
+  const bool inserted = allow_concurrent
+      ? range_del_table_->InsertKeyValueConcurrently(tag, begin_key, end_key)
+      : range_del_table_->InsertKeyValue(tag, begin_key, end_key);
+  if (UNLIKELY(!inserted)) {
+    return Status::TryAgain("key+seq exists");
+  }
+
+  const size_t encoded_len = MemTableRep::EncodeKeyValueSize(begin_key, real_end_key);
+  constexpr auto relaxed = std::memory_order_relaxed;
+  if (!allow_concurrent) {
+    num_entries_.store(num_entries_.load(relaxed) + 1, relaxed);
+    num_range_deletes_.store(num_range_deletes_.load(relaxed) + 1, relaxed);
+    data_size_.store(data_size_.load(relaxed) + encoded_len, relaxed);
+    raw_key_size_.store(raw_key_size_.load(relaxed) + begin_key.size_ + 8, relaxed);
+    raw_value_size_.store(raw_value_size_.load(relaxed) + real_end_key.size_, relaxed);
+    if (largest_seqno_.load(relaxed) < s) {
+      largest_seqno_.store(s, relaxed);
+    }
+    assert(first_seqno_ == 0 || s >= first_seqno_);
+    if (first_seqno_.load(relaxed) == 0) {
+      first_seqno_.store(s, relaxed);
+      if (earliest_seqno_.load(relaxed) == kMaxSequenceNumber) {
+        earliest_seqno_.store(s, relaxed);
+      }
+      assert(s >= earliest_seqno_.load());
+    }
+    MaybeUpdateNewestUDT(begin_key);
+    if (!defer_flush_check) {
+      UpdateFlushState();
+    }
+    UpdateOldestKeyTime(GetTimeForFirstKey());
+  } else {
+    RecordConcurrentEntry(s, post_process_info);
+    post_process_info->data_size += encoded_len;
+    post_process_info->raw_key_size += begin_key.size_ + 8;
+    post_process_info->raw_value_size += real_end_key.size_;
+  }
+
+  {
+    auto new_cache = std::make_shared<FragmentedRangeTombstoneListCache>();
+    size_t size = cached_range_tombstone_.Size();
+    if (allow_concurrent) {
+      post_process_info->num_range_deletes++;
+      range_del_mutex_.lock();
+    }
+    for (size_t i = 0; i < size; ++i) {
+      std::shared_ptr<FragmentedRangeTombstoneListCache>* local_cache_ref_ptr =
+          cached_range_tombstone_.AccessAtCore(i);
+      auto new_local_cache_ref = std::make_shared<
+          const std::shared_ptr<FragmentedRangeTombstoneListCache>>(new_cache);
+      // It is okay for some reader to load old cache during invalidation as
+      // the new sequence number is not published yet.
+      // Each core will have a shared_ptr to a shared_ptr to the cached
+      // fragmented range tombstones, so that ref count is maintianed locally
+      // per-core using the per-core shared_ptr.
+      std::atomic_store_explicit(
+          local_cache_ref_ptr,
+          std::shared_ptr<FragmentedRangeTombstoneListCache>(
+              new_local_cache_ref, new_cache.get()),
+          std::memory_order_relaxed);
+    }
+
+    if (allow_concurrent) {
+      range_del_mutex_.unlock();
+    }
+    is_range_del_table_empty_.store(false, std::memory_order_relaxed);
+  }
+  return Status::OK();
 }
 
 // Callback from MemTable::Get()

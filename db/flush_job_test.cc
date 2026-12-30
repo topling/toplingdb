@@ -212,8 +212,8 @@ TEST_F(FlushJobTest, NonEmpty) {
   }
 
   {
-    ASSERT_OK(new_mem->Add(SequenceNumber(10000), kTypeRangeDeletion, "9995",
-                           "9999a", nullptr /* kv_prot_info */));
+    ASSERT_OK(new_mem->AddRangeDel(SequenceNumber(10000), "9995",
+                                   "9999a", nullptr /* kv_prot_info */));
     InternalKey internal_key("9995", SequenceNumber(10000), kTypeRangeDeletion);
     inserted_keys.push_back({internal_key.Encode().ToString(), "9999a"});
   }

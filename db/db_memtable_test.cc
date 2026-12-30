@@ -429,6 +429,52 @@ TEST_F(DBMemTableTest, ConcurrentBatchPartialFailure) {
   }
 }
 
+TEST_F(DBMemTableTest, RangeDelAccounting) {
+  for (bool concurrent : {false, true}) {
+    SCOPED_TRACE(concurrent);
+    Options options;
+    options.memtable_as_log_index = false;
+    options.memtable_factory = std::make_shared<SkipListFactory>();
+    options.memtable_max_range_deletions = 2;
+    options.allow_concurrent_memtable_write = concurrent;
+    InternalKeyComparator cmp(BytewiseComparator());
+    ImmutableOptions ioptions(options);
+    WriteBufferManager wb(options.db_write_buffer_size);
+    MemTable mem(cmp, ioptions, MutableCFOptions(options), &wb, kMaxSequenceNumber, 0);
+
+    MemTablePostProcessInfo post;
+    auto* counters = concurrent ? &post : nullptr;
+    ASSERT_OK(mem.AddRangeDel(11, "a", "bb", nullptr, counters));
+    ASSERT_TRUE(mem.AddRangeDel(11, "a", "bb", nullptr, counters).IsTryAgain());
+    if (concurrent) {
+      ASSERT_EQ(0U, mem.num_range_deletes());
+      mem.BatchPostProcess(post);
+    }
+    ASSERT_EQ(1U, mem.num_entries());
+    ASSERT_EQ(1U, mem.num_range_deletes());
+    ASSERT_EQ(0U, mem.num_deletes());
+    ASSERT_EQ(9U, mem.raw_key_size());
+    ASSERT_EQ(2U, mem.raw_value_size());
+    ASSERT_EQ(MemTableRep::EncodeKeyValueSize("a", "bb"), mem.get_data_size());
+    ASSERT_EQ(11U, mem.GetFirstSequenceNumber());
+    ASSERT_EQ(11U, mem.GetEarliestSequenceNumber());
+    ASSERT_FALSE(mem.ShouldScheduleFlush());
+
+    // Concurrent writes may arrive out of sequence.
+    post = {};
+    ASSERT_OK(mem.AddRangeDel(concurrent ? 7 : 13, "c", "d", nullptr, counters));
+    if (concurrent) {
+      mem.BatchPostProcess(post);
+    }
+    ASSERT_EQ(2U, mem.num_entries());
+    ASSERT_EQ(2U, mem.num_range_deletes());
+    ASSERT_EQ(concurrent ? 7U : 11U, mem.GetFirstSequenceNumber());
+    ASSERT_EQ(concurrent ? 7U : 11U, mem.GetEarliestSequenceNumber());
+    ASSERT_EQ(concurrent ? 11U : 13U, mem.largest_seqno());
+    ASSERT_TRUE(mem.ShouldScheduleFlush());
+  }
+}
+
 TEST_F(DBMemTableTest, ConcurrentRangeBatchSchedulesFlushPerCF) {
   Options options = CurrentOptions();
   options.unordered_write = true;  // Exercise concurrent insertion with a single writer.

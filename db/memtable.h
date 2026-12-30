@@ -288,6 +288,15 @@ class MemTable : public CacheAlignedNewDelete {
              bool allow_concurrent = false,
              MemTablePostProcessInfo* post_process_info = nullptr,
              void** hint = nullptr);
+
+  // Add a tombstone for [begin_key, end_key). As with Add(), a duplicate
+  // returns TryAgain. Concurrent writers supply per-batch counters.
+  // A serial batch can defer its flush check until it releases its hints.
+  Status AddRangeDel(SequenceNumber seq, const Slice& begin_key, Slice end_key,
+                     const ProtectionInfoKVOS64* kv_prot_info,
+                     MemTablePostProcessInfo* post_process_info = nullptr,
+                     bool defer_flush_check = false);
+
   bool IsLogIndex() const { return table_->SupportMemTableAsLogIndex(); }
 
   // Used to Get value associated with key or Get Merge Operands associated

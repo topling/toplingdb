@@ -1974,7 +1974,7 @@ TEST_F(DBCsppCrashSafeTest, RecoveredTableCarriesRangeDels) {
   ASSERT_OK(mem->Add(1, kTypeValue, "a", "1", nullptr));
   ASSERT_OK(mem->Add(2, kTypeValue, "d", "4", nullptr));
   // the range deletion is what covers "h", and its end key is exclusive
-  ASSERT_OK(mem->Add(3, kTypeRangeDeletion, "c", "h", nullptr));
+  ASSERT_OK(mem->AddRangeDel(3, "c", "h", nullptr));
   mem->MarkImmutable();
   // the flush thread reached ConvertToReadOnly() before the crash, which is
   // what persists the range deletion tree into the memtable's own file
@@ -2136,7 +2136,7 @@ TEST_F(DBCsppCrashSafeTest, RecoveredTableRangeDelCountsAndBounds) {
       ASSERT_OK(mem->Add(row.seq, kTypeValue, row.key, "v", nullptr));
     }
     for (const RangeDel& rd : c.rds) {
-      ASSERT_OK(mem->Add(rd.seq, kTypeRangeDeletion, rd.start, rd.end, nullptr));
+      ASSERT_OK(mem->AddRangeDel(rd.seq, rd.start, rd.end, nullptr));
     }
     mem->MarkImmutable();
     // the flush thread reached ConvertToReadOnly() before the crash, which is

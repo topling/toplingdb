@@ -2650,6 +2650,11 @@ class MemTableInserter : public WriteBatch::Handler {
         mem->Add(sequence_, delete_type, key, value, kv_prot_info,
                  concurrent_memtable_writes_, get_post_process_info(mem),
                  GetBatchHint(mem));
+    PostDelete(ret_status);
+    return ret_status;
+  }
+
+  void PostDelete(const Status& ret_status) {
     if (UNLIKELY(ret_status.IsTryAgain())) {
       assert(seq_per_batch_);
       const bool kBatchBoundary = true;
@@ -2658,7 +2663,6 @@ class MemTableInserter : public WriteBatch::Handler {
       MaybeAdvanceSeq();
       CheckMemtableFull();
     }
-    return ret_status;
   }
 
   Status DeleteCF(uint32_t column_family_id, const Slice& key) override {
@@ -2856,15 +2860,20 @@ class MemTableInserter : public WriteBatch::Handler {
       }
     }
 
+    MemTable* mem = cf_mems_->GetMemTable();
+    // Register even a range-only serial batch for the check in ~MemTableInserter().
+    const bool defer_flush_check = !concurrent_memtable_writes_ && GetBatchHint(mem) != nullptr;
+    auto* post = get_post_process_info(mem);
     if (kv_prot_info != nullptr) {
       auto mem_kv_prot_info =
           kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
-      ret_status = DeleteImpl(column_family_id, begin_key, end_key,
-                              kTypeRangeDeletion, &mem_kv_prot_info);
+      ret_status = mem->AddRangeDel(sequence_, begin_key, end_key,
+                                    &mem_kv_prot_info, post, defer_flush_check);
     } else {
-      ret_status = DeleteImpl(column_family_id, begin_key, end_key,
-                              kTypeRangeDeletion, nullptr /* kv_prot_info */);
+      ret_status = mem->AddRangeDel(sequence_, begin_key, end_key,
+                                    nullptr, post, defer_flush_check);
     }
+    PostDelete(ret_status);
     // optimize for non-recovery mode
     // If `ret_status` is `TryAgain` then the next (successful) try will add
     // the key to the rebuilding transaction object. If `ret_status` is

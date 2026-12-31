@@ -953,6 +953,33 @@ TEST_P(PerConfigMergeOperatorPinningTest, Randomized) {
   VerifyDBFromMap(true_data);
 }
 
+TEST_F(DBMergeOperatorTest, ProtectedMergeWithLogIndexFallback) {
+  Options options = CurrentOptions();
+  options.memtable_as_log_index = true;
+  // The WAL wraps values, but SkipList stores the materialized value.
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  options.allow_concurrent_memtable_write = false;
+  options.merge_operator = MergeOperators::CreateStringAppendOperator();
+  options.max_successive_merges = 1;
+  DestroyAndReopen(options);
+
+  WriteOptions wo;
+  wo.protection_bytes_per_key = 8;
+  ASSERT_OK(db_->Put(wo, "key", "base"));
+  ASSERT_OK(db_->Merge(wo, "key", "first"));
+  ManagedSnapshot before(db_);
+  ASSERT_OK(db_->Merge(wo, "key", "second"));
+  std::vector<KeyVersion> versions;
+  ASSERT_OK(GetAllKeyVersions(db_, db_->DefaultColumnFamily(), "key", "key", 3, &versions));
+  ASSERT_EQ(3U, versions.size());
+  ASSERT_EQ(kTypeValue, versions[0].type);
+  ASSERT_EQ("base,first,second", versions[0].value);
+  ASSERT_EQ("base,first", Get("key", before.snapshot()));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("base,first,second", Get("key"));
+  ASSERT_EQ("base,first", Get("key", before.snapshot()));
+}
+
 TEST_F(DBMergeOperatorTest, MaxSuccessiveMergesBaseValues) {
   Options options = CurrentOptions();
   if (options.memtable_as_log_index) {

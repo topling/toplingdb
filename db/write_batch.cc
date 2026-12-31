@@ -2981,6 +2981,7 @@ class MemTableInserter : public WriteBatch::Handler {
         assert(merge_operator);
 
         const auto& columns = existing.columns();
+        const Slice operand = get_real_value(value);
 
         Status merge_status;
         std::string new_value;
@@ -2992,7 +2993,7 @@ class MemTableInserter : public WriteBatch::Handler {
           // value.
           merge_status = MergeHelper::TimedFullMerge(
               merge_operator, key, MergeHelper::kPlainBaseValue,
-              WideColumnsHelper::GetDefaultColumn(columns), {get_real_value(value)},
+              WideColumnsHelper::GetDefaultColumn(columns), {operand},
               moptions->info_log, moptions->statistics,
               SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
@@ -3003,7 +3004,7 @@ class MemTableInserter : public WriteBatch::Handler {
           // value.
           merge_status = MergeHelper::TimedFullMerge(
               merge_operator, key, MergeHelper::kWideBaseValue, columns,
-              {get_real_value(value)}, moptions->info_log, moptions->statistics,
+              {operand}, moptions->info_log, moptions->statistics,
               SystemClock::Default().get(),
               /* update_num_ops_stats */ false, /* op_failure_scope */ nullptr,
               &new_value, /* result_operand */ nullptr, &new_value_type);
@@ -3019,21 +3020,21 @@ class MemTableInserter : public WriteBatch::Handler {
           assert(new_value_type == kTypeValue ||
                  new_value_type == kTypeWideColumnEntity);
 
+          Slice mem_value = new_value;
+          KeyValuePassMemTable kv_pmt;
+          if (memtable_as_log_index_) {
+            kv_pmt = *(KeyValuePassMemTable*)value.data_;
+            kv_pmt.value = new_value;
+            mem_value = Slice((char*)&kv_pmt, sizeof(kv_pmt));
+          }
           if (kv_prot_info != nullptr) {
             auto merged_kv_prot_info =
                 kv_prot_info->StripC(column_family_id).ProtectS(sequence_);
-            merged_kv_prot_info.UpdateV(value, new_value);
+            merged_kv_prot_info.UpdateV(operand, new_value);
             merged_kv_prot_info.UpdateO(kTypeMerge, new_value_type);
-            ret_status = mem->Add(sequence_, new_value_type, key, new_value,
+            ret_status = mem->Add(sequence_, new_value_type, key, mem_value,
                                   &merged_kv_prot_info, false, nullptr, hint);
           } else {
-            Slice mem_value = new_value;
-            KeyValuePassMemTable kv_pmt;
-            if (memtable_as_log_index_) {
-              kv_pmt = *(KeyValuePassMemTable*)value.data_;
-              kv_pmt.value = new_value;
-              mem_value = Slice((char*)&kv_pmt, sizeof(kv_pmt));
-            }
             ret_status = mem->Add(sequence_, new_value_type, key, mem_value,
                                   nullptr /* kv_prot_info */, false, nullptr,
                                   hint);

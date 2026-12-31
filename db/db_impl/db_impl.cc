@@ -5561,8 +5561,7 @@ Status DBImpl::DeleteFilesInRanges(ColumnFamilyHandle* column_family,
     for (size_t r = 0; r < n; r++) {
       auto begin = ranges[r].start, end = ranges[r].limit;
       for (int i = 1; i < cfd->NumberLevels(); i++) {
-        if (vstorage->LevelFiles(i).empty() ||
-            !vstorage->OverlapInLevel(i, begin, end)) {
+        if (!vstorage->OverlapInLevel(i, begin, end)) {
           continue;
         }
         std::vector<FileMetaData*> level_files;

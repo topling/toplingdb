@@ -754,12 +754,14 @@ Version::~Version() {
 
 int FindFile(const InternalKeyComparator& icmp,
              const LevelFilesBrief& file_level, const Slice& key) {
+  assert(file_level.num_files > 0);
   return FindFileInRange(icmp, file_level, ParsedInternalKey(key), 0,
                          static_cast<uint32_t>(file_level.num_files));
 }
 
 int FindFile(const InternalKeyComparator& icmp,
              const LevelFilesBrief& file_level, const ParsedInternalKey& key) {
+  assert(file_level.num_files > 0);
   return FindFileInRange(icmp, file_level, key, 0,
                          static_cast<uint32_t>(file_level.num_files));
 }
@@ -4631,7 +4633,7 @@ bool Version::Unref() {
 bool VersionStorageInfo::OverlapInLevel(int level,
                                         const Slice* smallest_user_key,
                                         const Slice* largest_user_key) {
-  if (level >= num_non_empty_levels_) {
+  if (files_[level].empty()) {
     // empty level, no overlap
     return false;
   }

@@ -216,6 +216,20 @@ class VersionStorageInfoTest : public VersionStorageInfoTestBase {
   ~VersionStorageInfoTest() override = default;
 };
 
+TEST_F(VersionStorageInfoTest, OverlapInEmptyLevel) {
+  // L1 is empty but lies below num_non_empty_levels_.
+  Add(2, 1, "a", "z", 100);
+  UpdateVersionStorageInfo();
+
+  const Slice begin("a"), end("z");
+  ASSERT_FALSE(vstorage_.OverlapInLevel(1, &begin, &end));
+  ASSERT_FALSE(vstorage_.OverlapInLevel(1, nullptr, &end));
+  ASSERT_FALSE(vstorage_.OverlapInLevel(1, &begin, nullptr));
+  ASSERT_FALSE(vstorage_.OverlapInLevel(1, nullptr, nullptr));
+  ASSERT_TRUE(vstorage_.OverlapInLevel(2, &begin, &end));
+  ASSERT_FALSE(vstorage_.OverlapInLevel(3, &begin, &end));
+}
+
 TEST_F(VersionStorageInfoTest, MaxBytesForLevelStatic) {
   ioptions_.level_compaction_dynamic_level_bytes = false;
   mutable_cf_options_.max_bytes_for_level_base = 10;
@@ -1081,16 +1095,6 @@ class FindLevelFileTest : public testing::Test {
                                  (largest != nullptr ? &l : nullptr));
   }
 };
-
-TEST_F(FindLevelFileTest, LevelEmpty) {
-  LevelFileInit(0);
-
-  ASSERT_EQ(0, Find("foo"));
-  ASSERT_TRUE(!Overlaps("a", "z"));
-  ASSERT_TRUE(!Overlaps(nullptr, "z"));
-  ASSERT_TRUE(!Overlaps("a", nullptr));
-  ASSERT_TRUE(!Overlaps(nullptr, nullptr));
-}
 
 TEST_F(FindLevelFileTest, LevelSingle) {
   LevelFileInit(1);

@@ -3068,6 +3068,36 @@ TEST_P(DBRangeDeletionHintTest, MixedRangeDeletionBatchPreservesHintToken) {
   Close();
 }
 
+TEST_P(DBRangeDeletionHintTest, RangeOnlyBatchRequestsFlush) {
+  Close();
+  const auto& param = GetParam();
+  Options options = LogRefCrashOptions(dbname_, param.config, param.idle);
+  options.memtable_as_log_index = param.config[1] != 'N';
+  options.allow_concurrent_memtable_write = param.concurrent;
+  options.unordered_write = param.concurrent;
+  options.memtable_max_range_deletions = 2;
+  Destroy(options);
+  ASSERT_OK(TryReopen(options));
+  auto* cfd = dbfull()->GetVersionSet()->GetColumnFamilySet()->GetDefault();
+  auto* mem = cfd->mem();
+  WriteOptions wo;
+  wo.protection_bytes_per_key = 8;
+  ASSERT_OK(db_->DeleteRange(wo, db_->DefaultColumnFamily(), "a", "c"));
+  ASSERT_FALSE(mem->ShouldScheduleFlush());
+
+  // No point insert registers a hint or runs another flush check.
+  ASSERT_OK(db_->DeleteRange(wo, db_->DefaultColumnFamily(), "b", "d"));
+  ASSERT_EQ(2U, mem->num_range_deletes());
+  if (param.concurrent) {
+    // The batch already scheduled the flush. The next write switches memtables.
+    ASSERT_OK(db_->Put(wo, "trigger", "value"));
+    ASSERT_EQ(0U, cfd->mem()->num_range_deletes());
+  } else {
+    ASSERT_TRUE(mem->ShouldScheduleFlush());
+  }
+  Close();
+}
+
 static Options PersistentStatsOptions(const std::string& dbname, const std::string& config) {
   Options options = BaseCrashSafeOptions(dbname, true, config[1] != 'N');
   options.cf_paths = {{dbname, 0}};

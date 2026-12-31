@@ -366,6 +366,32 @@ TEST_F(DBMemTableTest, InsertWithHint) {
   ASSERT_EQ("vvv", Get("NotInPrefixDomain"));
 }
 
+TEST_F(DBMemTableTest, ConcurrentRangeBatchSchedulesFlushPerCF) {
+  Options options = CurrentOptions();
+  options.unordered_write = true;  // Exercise concurrent insertion with a single writer.
+  options.memtable_max_range_deletions = 2;
+  CreateAndReopenWithCF({"one", "two"}, options);
+
+  WriteBatch batch;
+  ASSERT_OK(batch.DeleteRange(handles_[1], "a", "b"));
+  ASSERT_OK(batch.DeleteRange(handles_[2], "a", "b"));
+  ASSERT_OK(batch.DeleteRange(handles_[1], "c", "d"));
+  ASSERT_OK(batch.DeleteRange(handles_[2], "c", "d"));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+
+  auto check_entries = [&](uint64_t expected) {
+    for (auto* cf : {handles_[1], handles_[2]}) {
+      uint64_t entries;
+      ASSERT_TRUE(db_->GetIntProperty(cf, DB::Properties::kNumEntriesActiveMemTable, &entries));
+      ASSERT_EQ(expected, entries) << cf->GetName();
+    }
+  };
+  check_entries(2);
+  // The next write drains the flush scheduler without touching either CF.
+  ASSERT_OK(Put("trigger", "value"));
+  check_entries(0);
+}
+
 TEST_F(DBMemTableTest, ShouldFlushNowWithoutRangeDel) {
   Options options;
   options.memtable_as_log_index = false;

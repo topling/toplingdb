@@ -2326,6 +2326,13 @@ class MemTableInserter : public WriteBatch::Handler {
   uint64_t recovery_log_offset_ = 0;
 
   ~MemTableInserter() override {
+    GetPostMap().for_each([this](auto& entry) {
+      // Add can fail after we have created the per-memtable entry.
+      if (entry.second.num_entries != 0) {
+        entry.first->BatchPostProcess(entry.second);
+        CheckMemtableFull(entry.second.cfd);
+      }
+    });
     if (dup_dectector_on_) {
       reinterpret_cast<DuplicateDetector*>(&duplicate_detector_)
           ->~DuplicateDetector();
@@ -2367,15 +2374,6 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   SequenceNumber sequence() const { return sequence_; }
-
-  void PostProcess() {
-    assert(concurrent_memtable_writes_);
-    // If post info was not created there is nothing
-    // to process and no need to create on demand
-    GetPostMap().for_each([](auto& pair) {
-      pair.first->BatchPostProcess(pair.second);
-    });
-  }
 
   bool SeekToColumnFamily(uint32_t column_family_id, Status* s) {
    if (UNLIKELY(curr_cf_id_ != column_family_id)) {
@@ -3114,8 +3112,13 @@ class MemTableInserter : public WriteBatch::Handler {
   }
 
   void CheckMemtableFull() {
+    if (!concurrent_memtable_writes_) {
+      CheckMemtableFull(cf_mems_->current());
+    }
+  }
+
+  void CheckMemtableFull(ColumnFamilyData* cfd) {
     if (flush_scheduler_ != nullptr) {
-      auto* cfd = cf_mems_->current();
       assert(cfd != nullptr);
       if (cfd->mem()->ShouldScheduleFlush() &&
           cfd->mem()->MarkFlushScheduled()) {
@@ -3126,8 +3129,6 @@ class MemTableInserter : public WriteBatch::Handler {
     }
     // check if memtable_list size exceeds max_write_buffer_size_to_maintain
     if (trim_history_scheduler_ != nullptr) {
-      auto* cfd = cf_mems_->current();
-
       assert(cfd);
       assert(cfd->ioptions());
 
@@ -3401,7 +3402,11 @@ class MemTableInserter : public WriteBatch::Handler {
       // No need to batch counters locally if we don't use concurrent mode.
       return nullptr;
     }
-    return &GetPostMap()[mem];
+    auto& post = GetPostMap()[mem];
+    if (post.num_entries == 0) {
+      post.cfd = cf_mems_->current();
+    }
+    return &post;
   }
 };
 
@@ -3470,9 +3475,6 @@ Status WriteBatchInternal::InsertInto(
   Status s = writer->batch->Iterate(&inserter);
   assert(!seq_per_batch || batch_cnt != 0);
   assert(!seq_per_batch || inserter.sequence() - sequence == batch_cnt);
-  if (concurrent_memtable_writes) {
-    inserter.PostProcess();
-  }
   return s;
 }
 
@@ -3491,9 +3493,6 @@ Status WriteBatchInternal::InsertInto(
   Status s = batch->Iterate(&inserter);
   if (next_seq != nullptr) {
     *next_seq = inserter.sequence();
-  }
-  if (concurrent_memtable_writes) {
-    inserter.PostProcess();
   }
   return s;
 }

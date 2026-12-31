@@ -73,6 +73,7 @@ struct MemTablePostProcessInfo {
   uint64_t largest_seqno = 0;
   uint64_t raw_key_size = 0; // internal key
   uint64_t raw_value_size = 0;
+  class ColumnFamilyData* cfd;
 };
 
 // Iteration over the contents of a skip collection

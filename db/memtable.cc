@@ -300,6 +300,14 @@ void MemTable::UpdateOldestKeyTime() {
   }
 }
 
+void MemTable::RecordConcurrentEntry(SequenceNumber s, MemTablePostProcessInfo* post) {
+  assert(post->largest_seqno <= s);
+  if (post->num_entries++ == 0) {
+    post->first_seqno = s;
+  }
+  post->largest_seqno = s;
+}
+
 int MemTable::KeyComparator::operator()(const char* prefix_len_key1,
                                         const char* prefix_len_key2) const {
   // Internal keys are encoded as length-prefixed strings.
@@ -887,7 +895,7 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     }
 
     assert(post_process_info != nullptr);
-    post_process_info->num_entries++;
+    RecordConcurrentEntry(s, post_process_info);
     post_process_info->data_size += encoded_len;
     if (type == kTypeDeletion || type == kTypeSingleDeletion ||
         type == kTypeDeletionWithTimestamp) {
@@ -898,9 +906,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     }
     post_process_info->raw_key_size += key.size_ + 8;
     post_process_info->raw_value_size += real_value.size_;
-    if (post_process_info->largest_seqno < s) {
-        post_process_info->largest_seqno = s;
-    }
 
     if (UNLIKELY(nullptr != bloom_filter_)) {
     #if defined(TOPLINGDB_WITH_TIMESTAMP)
@@ -916,18 +921,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
       if (moptions_.memtable_whole_key_filtering) {
         bloom_filter_->AddConcurrently(key_without_ts);
       }
-    }
-
-    // atomically update first_seqno_ and earliest_seqno_.
-    uint64_t cur_seq_num = first_seqno_.load(std::memory_order_relaxed);
-    while ((cur_seq_num == 0 || s < cur_seq_num) &&
-           !first_seqno_.compare_exchange_weak(cur_seq_num, s)) {
-    }
-    uint64_t cur_earliest_seqno =
-        earliest_seqno_.load(std::memory_order_relaxed);
-    while (
-        (cur_earliest_seqno == kMaxSequenceNumber || s < cur_earliest_seqno) &&
-        !earliest_seqno_.compare_exchange_weak(cur_earliest_seqno, s)) {
     }
   }
   if (UNLIKELY(type == kTypeRangeDeletion)) {
@@ -961,6 +954,38 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
   }
   UpdateOldestKeyTime();
   return Status::OK();
+}
+
+void MemTable::BatchPostProcess(const MemTablePostProcessInfo& update_counters) {
+  num_entries_.fetch_add(update_counters.num_entries, std::memory_order_relaxed);
+  data_size_.fetch_add(update_counters.data_size, std::memory_order_relaxed);
+  if (update_counters.num_deletes != 0) {
+    num_deletes_.fetch_add(update_counters.num_deletes, std::memory_order_relaxed);
+  }
+  if (update_counters.num_merges != 0) {
+    num_merges_.fetch_add(update_counters.num_merges, std::memory_order_relaxed);
+  }
+  const auto first = update_counters.first_seqno;
+  uint64_t cur = first_seqno_.load(std::memory_order_relaxed);
+  while ((cur == 0 || first < cur) &&
+         !first_seqno_.compare_exchange_weak(cur, first, std::memory_order_relaxed)) {
+  }
+  cur = earliest_seqno_.load(std::memory_order_relaxed);
+  while (first < cur &&
+         !earliest_seqno_.compare_exchange_weak(cur, first, std::memory_order_relaxed)) {
+  }
+  uint64_t largest = largest_seqno_.load(std::memory_order_relaxed);
+  while (largest < update_counters.largest_seqno &&
+         !largest_seqno_.compare_exchange_weak(largest,
+                                               update_counters.largest_seqno,
+                                               std::memory_order_relaxed)) {
+  }
+  raw_key_size_.fetch_add(update_counters.raw_key_size, std::memory_order_relaxed);
+  raw_value_size_.fetch_add(update_counters.raw_value_size, std::memory_order_relaxed);
+  if (update_counters.num_range_deletes > 0) {
+    num_range_deletes_.fetch_add(update_counters.num_range_deletes, std::memory_order_relaxed);
+  }
+  UpdateFlushState();
 }
 
 // Callback from MemTable::Get()

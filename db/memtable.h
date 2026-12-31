@@ -70,6 +70,7 @@ struct MemTablePostProcessInfo {
   uint64_t num_deletes = 0;
   uint64_t num_merges = 0;
   uint64_t num_range_deletes = 0;
+  uint64_t first_seqno = kMaxSequenceNumber;
   uint64_t largest_seqno = 0;
   uint64_t raw_key_size = 0; // internal key
   uint64_t raw_value_size = 0;
@@ -376,29 +377,7 @@ class MemTable : public CacheAlignedNewDelete {
 
   // Update counters and flush status after inserting a whole write batch
   // Used in concurrent memtable inserts.
-  void BatchPostProcess(const MemTablePostProcessInfo& update_counters) {
-    num_entries_.fetch_add(update_counters.num_entries,
-                           std::memory_order_relaxed);
-    data_size_.fetch_add(update_counters.data_size, std::memory_order_relaxed);
-    if (update_counters.num_deletes != 0) {
-      num_deletes_.fetch_add(update_counters.num_deletes,
-                             std::memory_order_relaxed);
-    }
-    if (update_counters.num_merges != 0) {
-      num_merges_.fetch_add(update_counters.num_merges,
-                             std::memory_order_relaxed);
-    }
-    if (largest_seqno_.load(std::memory_order_relaxed) < update_counters.largest_seqno) {
-      largest_seqno_.store(update_counters.largest_seqno, std::memory_order_relaxed);
-    }
-    raw_key_size_.fetch_add(update_counters.raw_key_size, std::memory_order_relaxed);
-    raw_value_size_.fetch_add(update_counters.raw_value_size, std::memory_order_relaxed);
-    if (update_counters.num_range_deletes > 0) {
-      num_range_deletes_.fetch_add(update_counters.num_range_deletes,
-                                   std::memory_order_relaxed);
-    }
-    UpdateFlushState();
-  }
+  void BatchPostProcess(const MemTablePostProcessInfo& update_counters);
 
   // Get total number of entries in the mem table.
   // REQUIRES: external synchronization to prevent simultaneous
@@ -753,7 +732,7 @@ class MemTable : public CacheAlignedNewDelete {
 #endif
 
   void UpdateOldestKeyTime();
-
+  void RecordConcurrentEntry(SequenceNumber s, MemTablePostProcessInfo* post);
 
   // Always returns non-null and assumes certain pre-checks (e.g.,
   // is_range_del_table_empty_) are done. This is only valid during the lifetime

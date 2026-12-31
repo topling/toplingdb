@@ -290,6 +290,7 @@ TEST_F(DBMemTableTest, ConcurrentMergeWrite) {
                          true, &post_process_info1));
       v1.clear();
     }
+    mem->BatchPostProcess(post_process_info1);
   });
   ROCKSDB_NAMESPACE::port::Thread write_thread2([&]() {
     MemTablePostProcessInfo post_process_info2;
@@ -300,6 +301,7 @@ TEST_F(DBMemTableTest, ConcurrentMergeWrite) {
                          true, &post_process_info2));
       v2.clear();
     }
+    mem->BatchPostProcess(post_process_info2);
   });
   write_thread1.join();
   write_thread2.join();
@@ -364,6 +366,39 @@ TEST_F(DBMemTableTest, InsertWithHint) {
   ASSERT_EQ("bar_v1", Get("bar_k1"));
   ASSERT_EQ("bar_v2", Get("bar_k2"));
   ASSERT_EQ("vvv", Get("NotInPrefixDomain"));
+}
+
+TEST_F(DBMemTableTest, ConcurrentBatchPublication) {
+  Options options;
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  InternalKeyComparator cmp(BytewiseComparator());
+  ImmutableOptions ioptions(options);
+  WriteBufferManager wb(options.db_write_buffer_size);
+  MemTable mem(cmp, ioptions, MutableCFOptions(options), &wb, kMaxSequenceNumber, 0);
+
+  // Publish one-entry batches in arbitrary order. Once published, a sequence
+  // must remain covered even if a slower writer finishes an older batch.
+  constexpr int kWriters = 4, kBatches = 8192;
+  std::atomic<SequenceNumber> next{1};
+  port::Thread writers[kWriters];
+  for (auto& writer : writers) {
+    writer = port::Thread([&] {
+      MemTablePostProcessInfo post;
+      post.num_entries = 1;
+      for (int i = 0; i < kBatches; ++i) {
+        post.first_seqno = post.largest_seqno = next.fetch_add(1, std::memory_order_relaxed);
+        mem.BatchPostProcess(post);
+        ASSERT_GE(mem.largest_seqno(), post.largest_seqno);
+      }
+    });
+  }
+  for (auto& writer : writers) {
+    writer.join();
+  }
+  ASSERT_EQ(1U, mem.GetFirstSequenceNumber());
+  ASSERT_EQ(1U, mem.GetEarliestSequenceNumber());
+  ASSERT_EQ(kWriters * kBatches, mem.largest_seqno());
+  ASSERT_EQ(kWriters * kBatches, mem.num_entries());
 }
 
 TEST_F(DBMemTableTest, ConcurrentRangeBatchSchedulesFlushPerCF) {

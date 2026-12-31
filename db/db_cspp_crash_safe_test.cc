@@ -3038,6 +3038,8 @@ TEST_P(DBRangeDeletionHintTest, MixedRangeDeletionBatchPreservesHintToken) {
   Options options = LogRefCrashOptions(dbname_, param.config, param.idle);
   options.memtable_as_log_index = param.config[1] != 'N';
   options.allow_concurrent_memtable_write = param.concurrent;
+  // A single writer otherwise takes the serial WriteGroup path in both modes.
+  options.unordered_write = param.concurrent;
   Destroy(options);
   ASSERT_OK(TryReopen(options));
   ASSERT_OK(Put("d", "before range"));

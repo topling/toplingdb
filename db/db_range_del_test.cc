@@ -62,6 +62,32 @@ TEST_F(DBRangeDelTest, EndComesBeforeStartInvalidArgument) {
   ASSERT_EQ("val", Get("b"));
 }
 
+TEST_F(DBRangeDelTest, LogIndexRangeWithEmptyEndKey) {
+  Options options = CurrentOptions();
+  options.memtable_as_log_index = true;
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  // An empty end key is a valid exclusive upper bound in reverse order.
+  options.comparator = ReverseBytewiseComparator();
+  DestroyAndReopen(options);
+  ASSERT_OK(Put("z", "outside"));
+  ASSERT_OK(Put("b", "start"));
+  ASSERT_OK(Put("a", "inside"));
+  ASSERT_OK(Put("", "end"));
+  ManagedSnapshot before(db_);
+  WriteOptions wo;
+  wo.protection_bytes_per_key = 8;
+  ASSERT_OK(db_->DeleteRange(wo, db_->DefaultColumnFamily(), "b", ""));
+  ASSERT_EQ("outside", Get("z"));
+  ASSERT_EQ("NOT_FOUND", Get("b"));
+  ASSERT_EQ("NOT_FOUND", Get("a"));
+  ASSERT_EQ("end", Get(""));
+  ASSERT_EQ("inside", Get("a", before.snapshot()));
+  ASSERT_OK(Flush());
+  ASSERT_EQ("NOT_FOUND", Get("a"));
+  ASSERT_EQ("end", Get(""));
+  ASSERT_EQ("inside", Get("a", before.snapshot()));
+}
+
 TEST_F(DBRangeDelTest, FlushOutputHasOnlyRangeTombstones) {
   do {
     DestroyAndReopen(CurrentOptions());

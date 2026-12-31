@@ -412,6 +412,42 @@ TEST_F(DBMergeOperandTest, PinPlainValueWithoutMergeOperator) {
   }
 }
 
+TEST_F(DBMergeOperandTest, PinnedOperandsAcrossSSTAndMemtable) {
+  for (int max_open_files : {-1, 0}) {
+    SCOPED_TRACE(max_open_files);
+    Options options = CurrentOptions();
+    options.max_open_files = max_open_files;
+    options.merge_operator = MergeOperators::CreateStringAppendOperator();
+    BlockBasedTableOptions table_options;
+    table_options.no_block_cache = true;
+    options.table_factory.reset(NewBlockBasedTableFactory(table_options));
+    DestroyAndReopen(options);
+    const std::string base(40 * 1024, 'v');
+    ASSERT_OK(Put("key", base));
+    ASSERT_OK(Flush());
+    Reopen(options);  // Preload the SST reader or open it on demand.
+    ASSERT_OK(Merge("key", "delta"));
+
+    auto* cf = db_->DefaultColumnFamily();
+    PinnableSlice operands[2];
+    GetMergeOperandsOptions opts;
+    int count = 0;
+    opts.expected_max_number_of_operands = 1;
+    Status s = db_->GetMergeOperands(ReadOptions(), cf, "key", operands, &opts, &count);
+    ASSERT_TRUE(s.IsIncomplete());
+    ASSERT_EQ(2, count);
+
+    opts.expected_max_number_of_operands = count;
+    ASSERT_OK(db_->GetMergeOperands(ReadOptions(), cf, "key", operands, &opts, &count));
+    ASSERT_EQ(2, count);
+    ASSERT_TRUE(operands[0].IsPinned());
+    ASSERT_EQ("delta", operands[1]);
+    operands[1].Reset();
+    ASSERT_OK(Flush());
+    ASSERT_EQ(base, operands[0]);
+  }
+}
+
 TEST_F(DBMergeOperandTest, GetMergeOperandsLargeResultOptimization) {
   // These constants are chosen to trigger the large result optimization
   // (pinning a bundle of `DBImpl` resources).

@@ -13,6 +13,7 @@
 #include "port/stack_trace.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
+#include "test_util/mock_time_env.h"
 #include "utilities/merge_operators.h"
 
 namespace ROCKSDB_NAMESPACE {
@@ -74,6 +75,14 @@ class MockMemTableRep : public MemTableRep {
     return rep_->GetIterator(arena);
   }
 
+  bool NeedsUserKeyCompareInGet() const override { return rep_->NeedsUserKeyCompareInGet(); }
+
+  void FinishHint(void* hint) override {
+    ++num_finish_hint_;
+    rep_->FinishHint(hint);
+  }
+
+  int num_finish_hint() const { return num_finish_hint_; }
   void* last_hint_in() { return last_hint_in_; }
   void* last_hint_out() { return last_hint_out_; }
   int num_insert_with_hint() { return num_insert_with_hint_; }
@@ -83,6 +92,7 @@ class MockMemTableRep : public MemTableRep {
   void* last_hint_in_;
   void* last_hint_out_;
   int num_insert_with_hint_;
+  int num_finish_hint_ = 0;
 };
 
 extern MemTableRepFactory* NewCSPPMemTabForPlain(const std::string&);
@@ -369,6 +379,37 @@ TEST_F(DBMemTableTest, InsertWithHint) {
   ASSERT_EQ("vvv", Get("NotInPrefixDomain"));
 }
 
+TEST_F(DBMemTableTest, SerialBatchHintAcrossPrefixes) {
+  Options options = CurrentOptions();
+  options.allow_concurrent_memtable_write = false;
+  options.memtable_as_log_index = false;
+  auto factory = std::make_shared<MockMemTableRepFactory>();
+  options.memtable_factory = factory;
+  options.memtable_insert_with_hint_prefix_extractor.reset(new TestPrefixExtractor());
+  DestroyAndReopen(options);
+  auto* rep = factory->rep();
+
+  WriteBatch batch;
+  ASSERT_OK(batch.Put("a_1", "v"));
+  ASSERT_OK(batch.Delete("b_1"));
+  ASSERT_OK(batch.Put("plain", "v"));
+  ASSERT_OK(db_->Write(WriteOptions(), &batch));
+  if (g_cspp_fac) {
+    // One writer token spans both prefixes and the out-of-domain key.
+    ASSERT_EQ(3, rep->num_insert_with_hint());
+    ASSERT_NE(nullptr, rep->last_hint_in());
+    ASSERT_EQ(1, rep->num_finish_hint());
+    ASSERT_OK(Put("next", "v"));
+    ASSERT_EQ(nullptr, rep->last_hint_in());
+    ASSERT_EQ(2, rep->num_finish_hint());
+  } else {
+    // SkipList keeps independent per-prefix hints across batches.
+    ASSERT_EQ(2, rep->num_insert_with_hint());
+    ASSERT_EQ(nullptr, rep->last_hint_in());
+    ASSERT_EQ(0, rep->num_finish_hint());
+  }
+}
+
 TEST_F(DBMemTableTest, ConcurrentBatchPublication) {
   Options options;
   options.memtable_factory = std::make_shared<SkipListFactory>();
@@ -400,6 +441,91 @@ TEST_F(DBMemTableTest, ConcurrentBatchPublication) {
   ASSERT_EQ(1U, mem.GetEarliestSequenceNumber());
   ASSERT_EQ(kWriters * kBatches, mem.largest_seqno());
   ASSERT_EQ(kWriters * kBatches, mem.num_entries());
+}
+
+TEST_F(DBMemTableTest, ConcurrentBatchSequenceBounds) {
+  Options options;
+  options.memtable_as_log_index = false;
+  options.memtable_factory = std::make_shared<SkipListFactory>();
+  InternalKeyComparator cmp(BytewiseComparator());
+  ImmutableOptions ioptions(options);
+  WriteBufferManager wb(options.db_write_buffer_size);
+  MemTable mem(cmp, ioptions, MutableCFOptions(options), &wb, kMaxSequenceNumber, 0);
+
+  // Interleave two writers. Each writer's sequence is nondecreasing, but
+  // the second writer lowers both minima after the first one has started.
+  MemTablePostProcessInfo a, b;
+  ASSERT_OK(mem.Add(20, kTypeValue, "x", "v", nullptr, true, &a));
+  ASSERT_OK(mem.AddRangeDel(10, "a", "b", nullptr, &b));
+  ASSERT_OK(mem.Add(10, kTypeValue, "c", "v", nullptr, true, &b));
+  ASSERT_OK(mem.AddRangeDel(21, "d", "e", nullptr, &a));
+  ASSERT_OK(mem.Add(11, kTypeDeletion, "f", Slice(), nullptr, true, &b));
+  ASSERT_TRUE(mem.IsEmpty());
+  ASSERT_EQ(kMaxSequenceNumber, mem.GetEarliestSequenceNumber());
+  ASSERT_EQ(UINT64_MAX, mem.ApproximateOldestKeyTime());
+  ASSERT_EQ(20U, a.first_seqno);
+  ASSERT_EQ(10U, b.first_seqno);
+  ASSERT_EQ(21U, a.largest_seqno);
+  ASSERT_EQ(11U, b.largest_seqno);
+  mem.BatchPostProcess(a);
+  ASSERT_EQ(20U, mem.GetFirstSequenceNumber());
+  ASSERT_EQ(20U, mem.GetEarliestSequenceNumber());
+  ASSERT_NE(UINT64_MAX, mem.ApproximateOldestKeyTime());
+  mem.BatchPostProcess(b);
+  ASSERT_EQ(10U, mem.GetFirstSequenceNumber());
+  ASSERT_EQ(10U, mem.GetEarliestSequenceNumber());
+  ASSERT_EQ(21U, mem.largest_seqno());
+  ASSERT_EQ(5U, mem.num_entries());
+  ASSERT_EQ(2U, mem.num_range_deletes());
+}
+
+TEST_F(DBMemTableTest, ConcurrentBatchOldestKeyTime) {
+  struct Clock : MockSystemClock {
+    Clock() : MockSystemClock(SystemClock::Default()) {}
+    Status GetCurrentTime(int64_t* time) override {
+      if (++reads == 1) {
+        return Status::IOError("clock unavailable");
+      }
+      return MockSystemClock::GetCurrentTime(time);
+    }
+    int reads = 0;
+  } clock;
+  Options options;
+  InternalKeyComparator cmp(BytewiseComparator());
+  ImmutableOptions ioptions(options);
+  ioptions.clock = &clock;
+  WriteBufferManager wb(options.db_write_buffer_size);
+  MemTable mem(cmp, ioptions, MutableCFOptions(options), &wb, kMaxSequenceNumber, 0);
+
+  // A failed clock read leaves the next batch free to try again.
+  MemTablePostProcessInfo failed;
+  ASSERT_OK(mem.Add(1, kTypeValue, "k", "v", nullptr, true, &failed));
+  ASSERT_OK(mem.Add(2, kTypeValue, "k", "v", nullptr, true, &failed));
+  mem.BatchPostProcess(failed);
+  ASSERT_EQ(UINT64_MAX, mem.ApproximateOldestKeyTime());
+  ASSERT_EQ(1, clock.reads);
+
+  MemTablePostProcessInfo a, b, c;
+  clock.SetCurrentTime(100);
+  ASSERT_OK(mem.Add(10, kTypeValue, "x", "v", nullptr, true, &a));
+  ASSERT_TRUE(mem.Add(10, kTypeValue, "x", "v", nullptr, true, &b).IsTryAgain());
+  clock.SetCurrentTime(101);
+  ASSERT_OK(mem.AddRangeDel(20, "a", "b", nullptr, &b));
+  ASSERT_EQ(UINT64_MAX, mem.ApproximateOldestKeyTime());
+
+  // B finishes first. A must still publish its earlier insertion time.
+  clock.SetCurrentTime(102);
+  mem.BatchPostProcess(b);
+  ASSERT_EQ(101U, mem.ApproximateOldestKeyTime());
+  clock.SetCurrentTime(105);
+  ASSERT_OK(mem.AddRangeDel(11, "c", "d", nullptr, &a));
+  mem.BatchPostProcess(a);
+  ASSERT_EQ(100U, mem.ApproximateOldestKeyTime());
+
+  ASSERT_OK(mem.Add(30, kTypeValue, "y", "v", nullptr, true, &c));
+  mem.BatchPostProcess(c);
+  ASSERT_EQ(100U, mem.ApproximateOldestKeyTime());
+  ASSERT_EQ(3, clock.reads);
 }
 
 TEST_F(DBMemTableTest, ConcurrentBatchPartialFailure) {
@@ -618,5 +744,5 @@ int main(int argc, char** argv) {
   else {
     return ret;
   }
-  return RUN_ALL_TESTS();
+  return RUN_ALL_TESTS() || ret;
 }

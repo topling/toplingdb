@@ -372,7 +372,7 @@ class FilePickerMultiGet {
 
  public:
   FilePickerMultiGet(MultiGetRange* range,
-                     autovector<LevelFilesBrief>* file_levels,
+                     std::vector<LevelFilesBrief>* file_levels,
                      unsigned int num_levels, FileIndexer* file_indexer,
                      const Comparator* user_comparator,
                      const InternalKeyComparator* internal_comparator)
@@ -590,7 +590,7 @@ class FilePickerMultiGet {
   // the batch key range for the next SST file
   MultiGetRange::Iterator batch_iter_prev_;
   MultiGetRange::Iterator upper_key_;
-  autovector<LevelFilesBrief>* level_files_brief_;
+  std::vector<LevelFilesBrief>* level_files_brief_;
   bool search_ended_;
   bool is_hit_file_last_in_level_;
   LevelFilesBrief* curr_file_level_;

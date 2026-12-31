@@ -12,7 +12,6 @@
 #include "memory/arena.h"
 #include "options/cf_options.h"
 #include "rocksdb/sst_partitioner.h"
-#include "util/autovector.h"
 
 namespace ROCKSDB_NAMESPACE {
 // The file contains class Compaction, as well as some helper functions
@@ -538,7 +537,7 @@ class Compaction {
   const std::vector<CompactionInputFiles> inputs_;
 
   // A copy of inputs_, organized more closely in memory
-  autovector<LevelFilesBrief, 2> input_levels_;
+  std::vector<LevelFilesBrief> input_levels_;
 
   // State used to check for number of overlapping grandparent files
   // (grandparent == "output_level_ + 1")

@@ -386,7 +386,7 @@ struct FdWithKeyRange {
 
 // Data structure to store an array of FdWithKeyRange in one level
 // Actual data is guaranteed to be stored closely
-struct LevelFilesBrief {
+struct alignas(64) LevelFilesBrief {
   size_t num_files;
   FdWithKeyRange* files;
   uint64_t* prefix_cache = nullptr;

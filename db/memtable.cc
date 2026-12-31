@@ -285,18 +285,23 @@ void MemTable::UpdateFlushState() {
   }
 }
 
-void MemTable::UpdateOldestKeyTime() {
-  uint64_t oldest_key_time = oldest_key_time_.load(std::memory_order_relaxed);
-  if (UNLIKELY(oldest_key_time == std::numeric_limits<uint64_t>::max())) {
+uint64_t MemTable::GetTimeForFirstKey() const {
+  if (UNLIKELY(ApproximateOldestKeyTime() == UINT64_MAX)) {
     int64_t current_time = 0;
-    auto s = clock_->GetCurrentTime(&current_time);
-    if (s.ok()) {
+    if (clock_->GetCurrentTime(&current_time).ok()) {
       assert(current_time >= 0);
-      // If fail, the timestamp is already set.
-      oldest_key_time_.compare_exchange_strong(
-          oldest_key_time, static_cast<uint64_t>(current_time),
-          std::memory_order_relaxed, std::memory_order_relaxed);
+      return static_cast<uint64_t>(current_time);
     }
+  }
+  return UINT64_MAX;
+}
+
+void MemTable::UpdateOldestKeyTime(uint64_t key_time) {
+  // The batch with the earliest key may finish last.
+  uint64_t oldest = UINT64_MAX;
+  while (key_time < oldest &&
+         !oldest_key_time_.compare_exchange_weak(
+             oldest, key_time, std::memory_order_relaxed)) {
   }
 }
 
@@ -304,6 +309,7 @@ void MemTable::RecordConcurrentEntry(SequenceNumber s, MemTablePostProcessInfo* 
   assert(post->largest_seqno <= s);
   if (post->num_entries++ == 0) {
     post->first_seqno = s;
+    post->oldest_key_time = GetTimeForFirstKey();
   }
   post->largest_seqno = s;
 }
@@ -884,6 +890,7 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     if (!defer_flush_check) {
       UpdateFlushState();
     }
+    UpdateOldestKeyTime(GetTimeForFirstKey());
   } else {
     // As above, the hint belongs to table_ only
     bool res =
@@ -952,7 +959,6 @@ Status MemTable::Add(SequenceNumber s, ValueType type,
     }
     is_range_del_table_empty_.store(false, std::memory_order_relaxed);
   }
-  UpdateOldestKeyTime();
   return Status::OK();
 }
 
@@ -985,6 +991,7 @@ void MemTable::BatchPostProcess(const MemTablePostProcessInfo& update_counters) 
   if (update_counters.num_range_deletes > 0) {
     num_range_deletes_.fetch_add(update_counters.num_range_deletes, std::memory_order_relaxed);
   }
+  UpdateOldestKeyTime(update_counters.oldest_key_time);
   UpdateFlushState();
 }
 

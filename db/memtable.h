@@ -74,6 +74,7 @@ struct MemTablePostProcessInfo {
   uint64_t largest_seqno = 0;
   uint64_t raw_key_size = 0; // internal key
   uint64_t raw_value_size = 0;
+  uint64_t oldest_key_time = UINT64_MAX;
   class ColumnFamilyData* cfd;
 };
 
@@ -731,7 +732,8 @@ class MemTable : public CacheAlignedNewDelete {
   terark::minimal_sso<32> newest_udt_;
 #endif
 
-  void UpdateOldestKeyTime();
+  uint64_t GetTimeForFirstKey() const;
+  void UpdateOldestKeyTime(uint64_t key_time);
   void RecordConcurrentEntry(SequenceNumber s, MemTablePostProcessInfo* post);
 
   // Always returns non-null and assumes certain pre-checks (e.g.,

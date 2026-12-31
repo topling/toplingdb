@@ -9,6 +9,7 @@
 #include "db/db_test_util.h"
 #include "db/memtable.h"
 #include "db/range_del_aggregator.h"
+#include "db/write_batch_internal.h"
 #include "port/stack_trace.h"
 #include "rocksdb/memtablerep.h"
 #include "rocksdb/slice_transform.h"
@@ -399,6 +400,33 @@ TEST_F(DBMemTableTest, ConcurrentBatchPublication) {
   ASSERT_EQ(1U, mem.GetEarliestSequenceNumber());
   ASSERT_EQ(kWriters * kBatches, mem.largest_seqno());
   ASSERT_EQ(kWriters * kBatches, mem.num_entries());
+}
+
+TEST_F(DBMemTableTest, ConcurrentBatchPartialFailure) {
+  Options options;
+  InternalKeyComparator cmp(BytewiseComparator());
+  ImmutableOptions ioptions(options);
+  WriteBufferManager wb(options.db_write_buffer_size);
+  MemTable mem(cmp, ioptions, MutableCFOptions(options), &wb, 5, 0);
+  ColumnFamilyMemTablesDefault memtables(&mem);
+  for (bool prefix : {false, true}) {
+    WriteBatch batch(0, 0, 8, 0);
+    WriteBatchInternal::SetSequence(&batch, 10);
+    if (prefix) {
+      ASSERT_OK(batch.Put("a", "good"));
+    }
+    ASSERT_OK(batch.Put("b", "bad"));
+    // Corrupt only the last value, after computing the per-key checksums.
+    const_cast<char*>(batch.Data().data())[batch.GetDataSize() - 1] ^= 1;
+    Status s = WriteBatchInternal::InsertInto(&batch, &memtables, nullptr,
+                                              nullptr, false, 0, nullptr, true);
+    ASSERT_TRUE(s.IsCorruption());
+    ASSERT_EQ(prefix ? 1U : 0U, mem.num_entries());
+    ASSERT_EQ(prefix ? 10U : 0U, mem.GetFirstSequenceNumber());
+    ASSERT_EQ(prefix ? 10U : 0U, mem.largest_seqno());
+    ASSERT_EQ(5U, mem.GetEarliestSequenceNumber());
+    ASSERT_EQ(prefix, mem.ApproximateOldestKeyTime() != UINT64_MAX);
+  }
 }
 
 TEST_F(DBMemTableTest, ConcurrentRangeBatchSchedulesFlushPerCF) {

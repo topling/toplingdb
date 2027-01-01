@@ -1939,7 +1939,7 @@ class ReadonlyFileMmap : public Slice {
     p->ref_count_.fetch_add(1, std::memory_order_relaxed);
   }
   friend void intrusive_ptr_release(ReadonlyFileMmap* p) {
-    if (p->ref_count_.fetch_sub(1, std::memory_order_release) == 1) {
+    if (p->ref_count_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
       delete p;
     }
   }
